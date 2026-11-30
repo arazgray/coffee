@@ -54,6 +54,8 @@ pub enum Action {
     OpenStream,
     SubmitStream,
     CancelStream,
+    RecallStream(usize),
+    ScrollStream(usize),
     OpenSubtitles,
     OpenContainingFolder,
     ShowInPlaylist,
@@ -64,6 +66,8 @@ pub enum Action {
     Remove(usize),
     Scroll(i32),
     Play,
+    Resume(f64),
+    DismissResume,
     Previous,
     Next,
     LivePhoto,
@@ -424,6 +428,8 @@ pub struct StreamView<'a> {
     pub after: &'a str,
     pub all: bool,
     pub invalid: bool,
+    pub recent: &'a [String],
+    pub history_offset: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -480,6 +486,7 @@ pub struct View<'a> {
     pub slideshow_music: Option<&'a str>,
     pub picking_music: bool,
     pub stream: Option<StreamView<'a>>,
+    pub resume: Option<f64>,
     pub paused: bool,
     pub muted: bool,
     pub repeat_one: bool,
@@ -765,6 +772,12 @@ pub fn draw(mut v: View<'_>) -> Frame {
     }
     if !v.slideshow_playing {
         photo_actions(&mut f, v);
+    }
+    if let Some(seconds) = v.resume
+        && v.menu.is_none()
+        && v.stream.is_none()
+    {
+        resume_button(&mut f, v, seconds);
     }
     if v.buffering && !empty && v.menu.is_none() {
         let status = if is_stream(&v.media.path) {
@@ -1086,6 +1099,42 @@ fn prepare_panel(f: &mut Frame, v: View<'_>, prepare: PrepareView<'_>) {
     );
 }
 
+fn resume_button(f: &mut Frame, v: View<'_>, seconds: f64) {
+    let mut available = v.w - 24;
+    let mut y = 57;
+    if v.prepare.is_some() && v.controls_opacity > 0 {
+        let side_by_side = prepare_anchor(v).x - 18;
+        if side_by_side < 148 && v.h - bottom_height(v) >= 133 {
+            y = 96;
+        } else {
+            available = available.min(side_by_side);
+        }
+    }
+    if available < 60 {
+        return;
+    }
+    let dismiss_w = if available >= 148 { 32 } else { 0 };
+    let width = (available - dismiss_w).min(186);
+    let action = Rect::new(12, y, width, 32);
+    let label = if width >= 150 {
+        format!("Resume from {}", time(seconds))
+    } else if width >= 108 {
+        format!("Resume {}", time(seconds))
+    } else {
+        "Resume".into()
+    };
+    f.button(action, &label, v, (true, true), Action::Resume(seconds));
+    if dismiss_w > 0 {
+        f.button(
+            Rect::new(action.x + width + 3, action.y, dismiss_w - 3, action.h),
+            "×",
+            v,
+            (false, true),
+            Action::DismissResume,
+        );
+    }
+}
+
 fn stream_panel(f: &mut Frame, v: View<'_>, stream: StreamView<'_>) {
     f.hits.clear();
     f.seek = None;
@@ -1094,29 +1143,44 @@ fn stream_panel(f: &mut Frame, v: View<'_>, stream: StreamView<'_>) {
     f.rect(Rect::new(0, 0, v.w, v.h), 0, "0C0B0A", 105);
     f.hit(Rect::new(0, 0, v.w, v.h), Action::Scroll(0));
     let width = (v.w - 24).min(pixels(405));
-    let height = pixels(151);
+    let compact = v.h < pixels(205);
+    let base = pixels(if compact { 108 } else { 151 });
+    let heading_h = pixels(23);
+    let row_h = pixels(26);
+    let visible = ((v.h - base - heading_h - pixels(10)) / row_h)
+        .clamp(0, 5)
+        .min(stream.recent.len() as i32) as usize;
+    let offset = stream.history_offset.min(stream.recent.len() - visible);
+    let height = base
+        + if visible == 0 {
+            0
+        } else {
+            heading_h + visible as i32 * row_h
+        };
     let x = (v.w - width) / 2;
     let y = ((v.h - height) / 2).max(0);
     f.rect(Rect::new(x, y, width, height), 10, LINE, 0);
     f.rect(Rect::new(x + 1, y + 1, width - 2, height - 2), 9, PANEL, 0);
     f.text(x + 14, y + 12, pixels(14), 7, TEXT, true, "Open stream");
-    f.text(
-        x + 14,
-        y + 37,
-        pixels(11),
-        7,
-        if stream.invalid { "FF9D85" } else { MUTED },
-        false,
-        &shorten(
-            if stream.invalid {
-                "Enter a valid HTTP or HTTPS URL."
-            } else {
-                "HLS, DASH, or a direct HTTP(S) media URL."
-            },
-            ((width - 28) / 7).max(1) as usize,
-        ),
-    );
-    let input = Rect::new(x + 13, y + 62, width - 26, 32);
+    if !compact {
+        f.text(
+            x + 14,
+            y + 37,
+            pixels(11),
+            7,
+            if stream.invalid { "FF9D85" } else { MUTED },
+            false,
+            &shorten(
+                if stream.invalid {
+                    "Enter a valid HTTP or HTTPS URL."
+                } else {
+                    "HLS, DASH, or a direct HTTP(S) media URL."
+                },
+                ((width - 28) / 7).max(1) as usize,
+            ),
+        );
+    }
+    let input = Rect::new(x + 13, y + if compact { 37 } else { 62 }, width - 26, 32);
     f.rect(input, 5, if stream.invalid { "C16851" } else { ACCENT }, 30);
     f.rect(
         Rect::new(input.x + 1, input.y + 1, input.w - 2, input.h - 2),
@@ -1141,6 +1205,75 @@ fn stream_panel(f: &mut Frame, v: View<'_>, stream: StreamView<'_>) {
     };
     let url = format!("{before}{}{after}", if stream.all { "" } else { "│" });
     f.text(input.x + 8, input.y + 8, pixels(12), 7, TEXT, false, &url);
+    if visible > 0 {
+        let y = input.y + input.h + 7;
+        let paged = visible < stream.recent.len();
+        f.text(
+            input.x + 1,
+            y + heading_h / 2,
+            pixels(10),
+            4,
+            ACCENT,
+            true,
+            if paged && width < 180 {
+                "Recent"
+            } else {
+                "Recently streamed"
+            },
+        );
+        if paged {
+            let right = input.x + input.w;
+            for (column, icon, target, enabled) in [
+                (2, "ChevronUp", offset.saturating_sub(1), offset > 0),
+                (
+                    1,
+                    "ChevronDown",
+                    offset + 1,
+                    offset + visible < stream.recent.len(),
+                ),
+            ] {
+                f.icon_button(
+                    Rect::new(right - column * 23, y, 23, heading_h),
+                    icon,
+                    v,
+                    false,
+                    enabled,
+                    Action::ScrollStream(target),
+                );
+            }
+        }
+        for (i, url) in stream.recent.iter().enumerate().skip(offset).take(visible) {
+            let r = Rect::new(
+                input.x,
+                y + heading_h + (i - offset) as i32 * row_h,
+                input.w,
+                row_h - 2,
+            );
+            f.rect(
+                r,
+                4,
+                if r.contains(v.mouse) {
+                    "402D22"
+                } else {
+                    "2A211B"
+                },
+                0,
+            );
+            f.text(
+                r.x + 8,
+                r.y + r.h / 2,
+                pixels(11),
+                4,
+                TEXT,
+                false,
+                &shorten(
+                    &crate::history::stream_label(url),
+                    ((r.w - 16) / 7).max(1) as usize,
+                ),
+            );
+            f.hit(r, Action::RecallStream(i));
+        }
+    }
     let button_w = ((width - 33) / 2).min(100);
     let button_y = y + height - 43;
     f.button(
@@ -2178,6 +2311,104 @@ mod tests {
     use super::*;
 
     #[test]
+    fn saved_position_is_clickable_even_with_playback_controls_hidden() {
+        let media = Media {
+            kind: Kind::Video,
+            ..Default::default()
+        };
+        let mut v = video(&media);
+        v.controls_opacity = 0;
+        v.controls_interactive = false;
+        v.resume = Some(754.25);
+        let frame = draw(v);
+        assert!(
+            frame
+                .osd()
+                .lines()
+                .any(|line| line.ends_with("Resume from 12:34"))
+        );
+        for action in [Action::Resume(754.25), Action::DismissResume] {
+            let (r, _) = frame
+                .hits
+                .iter()
+                .find(|(_, target)| *target == action)
+                .unwrap();
+            assert_eq!(
+                frame.at(frame.layout.physical_point((r.x + r.w / 2, r.y + r.h / 2))),
+                action
+            );
+        }
+        v.menu = Some(Menu::Playback);
+        assert!(
+            !draw(v)
+                .hits
+                .iter()
+                .any(|(_, action)| matches!(action, Action::Resume(_)))
+        );
+    }
+
+    #[test]
+    fn stream_modal_shows_clickable_history_and_pages_in_a_short_window() {
+        let media = Media::default();
+        let mut v = video(&media);
+        let recent: Vec<_> = (0..8)
+            .map(|i| format!("https://source.test/{i}?token=private"))
+            .collect();
+        v.w = 380;
+        v.h = 210;
+        let stream = StreamView {
+            before: "https://",
+            after: "",
+            all: false,
+            invalid: false,
+            recent: &recent,
+            history_offset: 0,
+        };
+        v.stream = Some(stream);
+        let first = draw(v);
+        assert!(first.osd().contains("https://source.test/0"));
+        assert!(!first.osd().contains("token="));
+        assert!(
+            first
+                .hits
+                .iter()
+                .any(|(_, a)| *a == Action::ScrollStream(1))
+        );
+        assert!(
+            first
+                .hits
+                .iter()
+                .any(|(_, a)| *a == Action::RecallStream(0))
+        );
+        v.stream = Some(StreamView {
+            history_offset: 30,
+            ..stream
+        });
+        let last = draw(v);
+        let (r, _) = last
+            .hits
+            .iter()
+            .find(|(_, a)| *a == Action::RecallStream(7))
+            .unwrap();
+        assert_eq!(
+            last.at(last.layout.physical_point((r.x + 8, r.y + 8))),
+            Action::RecallStream(7)
+        );
+        let (open, _) = last
+            .hits
+            .iter()
+            .find(|(_, a)| *a == Action::SubmitStream)
+            .unwrap();
+        assert!(open.y >= r.y + r.h);
+        assert!(
+            !last
+                .hits
+                .iter()
+                .any(|(_, a)| matches!(a, Action::OpenFiles))
+        );
+    }
+
+    #[test]
     fn photos_have_a_segmented_zoom_control_and_a_slideshow_dropdown() {
         let media = Media {
             kind: Kind::Image,
@@ -2269,6 +2500,7 @@ mod tests {
             slideshow_music: None,
             picking_music: false,
             stream: None,
+            resume: None,
             paused: false,
             muted: false,
             repeat_one: false,

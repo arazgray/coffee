@@ -5,6 +5,7 @@ mod engine;
 mod fonts;
 mod gpu;
 mod heif_source;
+mod history;
 mod image_source;
 mod launch;
 mod library;
@@ -19,8 +20,9 @@ mod subtitles;
 mod ui;
 
 use crossfade::Crossfade;
-use engine::{Engine, Event, PointerEvent};
+use engine::{Engine, Event, PlaybackPosition, PointerEvent};
 use gpu::{DecodeChoice, Devices};
+use history::{History, Watch};
 use launch::{Mode as OpenMode, Request as OpenRequest};
 use photos::{PanBounds, PhotoFolder};
 use state::{
@@ -53,6 +55,8 @@ enum Input {
     Launch(Vec<String>),
     #[cfg(target_os = "macos")]
     MacKey(String, bool),
+    #[cfg(target_os = "macos")]
+    Quit,
     Picked(Picker, Option<String>),
     FontsLoaded(fonts::Catalog),
 }
@@ -73,6 +77,7 @@ struct Timings {
     speed: f64,
     reverse: bool,
     seekable: bool,
+    resume_supported: bool,
     dimensions: (i32, i32),
     backing_scale: f64,
     pan_bounds: PanBounds,
@@ -94,6 +99,8 @@ impl Timings {
             dimensions["w"].as_i64().unwrap_or_default() as i32,
             dimensions["h"].as_i64().unwrap_or_default() as i32,
         );
+        let seekable = mpv.get("seekable").as_bool() == Some(true);
+        let duration = mpv.get("duration").as_f64().unwrap_or_default();
         Self {
             paused: mpv.get("pause").as_bool().unwrap_or(true),
             muted: mpv.get("mute").as_bool().unwrap_or(false),
@@ -102,7 +109,7 @@ impl Timings {
             maximized: mpv.get("window-maximized").as_bool().unwrap_or(false),
             border: mpv.get("border").as_bool().unwrap_or(false),
             buffering: mpv.get("paused-for-cache").as_bool().unwrap_or(false),
-            duration: mpv.get("duration").as_f64().unwrap_or_default(),
+            duration,
             position: mpv.get("time-pos").as_f64().unwrap_or_default(),
             buffered: mpv
                 .get("demuxer-cache-duration")
@@ -111,7 +118,11 @@ impl Timings {
             volume: mpv.get("volume").as_f64().unwrap_or(100.0),
             speed: mpv.get("speed").as_f64().unwrap_or(1.0),
             reverse: mpv.get("play-direction").as_str() == Some("backward"),
-            seekable: mpv.get("seekable").as_bool() == Some(true),
+            seekable,
+            resume_supported: seekable
+                && duration.is_finite()
+                && duration > 0.0
+                && mpv.get("partially-seekable").as_bool() != Some(true),
             dimensions: size,
             // Cocoa reports the video surface and pointer in backing pixels.
             #[cfg(target_os = "macos")]
@@ -158,15 +169,19 @@ struct StreamInput {
     cursor: usize,
     all: bool,
     invalid: bool,
+    recent: Vec<String>,
+    history_offset: usize,
 }
 
 impl StreamInput {
-    fn open() -> Self {
+    fn open(recent: &[String]) -> Self {
         Self {
             text: "https://".into(),
             cursor: 8,
             all: false,
             invalid: false,
+            recent: recent.to_vec(),
+            history_offset: 0,
         }
     }
 
@@ -350,6 +365,8 @@ struct App {
     photos: Option<PhotoFolder>,
     live: Option<LivePreview>,
     stream: Option<StreamInput>,
+    history: History,
+    watch: Option<Watch>,
     subtitles: subtitles::Subtitles,
     fonts: fonts::Catalog,
     font_query: String,
@@ -378,7 +395,14 @@ impl App {
             ])?;
             self.mpv
                 .command(&["enable-section", "coffee-stream", "exclusive"])?;
-            self.stream = Some(StreamInput::open());
+            let recent = if self.playback.is_some() {
+                StreamInput::open(self.history.streams())
+            } else {
+                // Photo windows can display the history but only the shared
+                // playback window owns and updates it.
+                StreamInput::open(History::open().streams())
+            };
+            self.stream = Some(recent);
             self.pending_click = None;
             Ok(())
         }
@@ -396,6 +420,52 @@ impl App {
         let url = url.to_owned();
         self.stream_dialog(true)?;
         self.open_files([url], OpenMode::Play);
+        Ok(())
+    }
+
+    fn recall_stream(&mut self, index: usize) {
+        if let Some(input) = &mut self.stream
+            && let Some(url) = input.recent.get(index)
+        {
+            input.text.clone_from(url);
+            input.cursor = input.text.len();
+            input.all = false;
+            input.invalid = false;
+        }
+    }
+
+    fn save_history(&mut self, sample: Option<PlaybackPosition>) {
+        if let (Some(sample), Some(watch)) = (sample, &mut self.watch) {
+            if sample.finished {
+                self.history.finish(watch);
+                watch.dismiss();
+            } else {
+                self.history
+                    .checkpoint(watch, sample.seconds, sample.duration);
+            }
+        }
+        if let Err(error) = self.history.flush() {
+            eprintln!("Couldn’t save playback history: {error}");
+        }
+    }
+
+    fn resume_offer(&self) -> Option<f64> {
+        self.watch
+            .as_ref()
+            .filter(|_| self.timing.resume_supported)?
+            .offer(self.timing.position, self.timing.duration)
+    }
+
+    fn resume_playback(&mut self, seconds: f64) -> Result<(), String> {
+        if self.resume_offer() == Some(seconds) {
+            self.playback_health.interrupt();
+            self.mpv
+                .command(&["seek", &seconds.to_string(), "absolute+exact"])?;
+            if let Some(watch) = &mut self.watch {
+                watch.dismiss();
+            }
+            self.mpv.set("pause", "no")?;
+        }
         Ok(())
     }
 
@@ -1251,6 +1321,8 @@ impl App {
                 files,
                 mode: OpenMode::Play,
             }),
+            #[cfg(target_os = "macos")]
+            Input::Quit => self.action(Action::Quit),
             Input::Picked(picker, value) => {
                 self.picker = false;
                 self.hovered = Instant::now();
@@ -1388,6 +1460,23 @@ impl App {
             }
             Action::SubmitStream => self.submit_stream(),
             Action::CancelStream => self.stream_dialog(true),
+            Action::RecallStream(index) => {
+                self.recall_stream(index);
+                Ok(())
+            }
+            Action::ScrollStream(offset) => {
+                if let Some(input) = &mut self.stream {
+                    input.history_offset = offset;
+                }
+                Ok(())
+            }
+            Action::Resume(seconds) => self.resume_playback(seconds),
+            Action::DismissResume => {
+                if let Some(watch) = &mut self.watch {
+                    watch.dismiss();
+                }
+                Ok(())
+            }
             Action::Play if self.media.kind == Kind::Video || self.media.kind == Kind::Music => {
                 if self.menu == Some(Menu::Context) {
                     self.menu = None;
@@ -1786,6 +1875,7 @@ impl App {
             Event::Shutdown => return false,
             Event::Start(id) => {
                 self.active_file = Some(id);
+                self.watch = None;
                 self.reverse_hwdec = None;
                 self.seek_preview.source(&self.mpv, None);
                 self.prepare_target = None;
@@ -1819,6 +1909,13 @@ impl App {
                 }
                 self.pending_click = None;
                 self.refresh_media();
+                if self.playback.is_some()
+                    && self.live.is_none()
+                    && matches!(self.media.kind, Kind::Video | Kind::Music)
+                {
+                    self.watch = self.history.watch(&self.media.path);
+                    self.save_history(None);
+                }
                 self.preview_original();
                 if self.media.kind == Kind::Video && self.live.is_none() {
                     let av1 = self.mpv.get("current-tracks/video/codec").as_str() == Some("av1");
@@ -1842,7 +1939,15 @@ impl App {
                 *metadata = Instant::now();
                 self.hovered = Instant::now();
             }
+            Event::Unloading(sample) => self.save_history(sample),
             Event::End { id, eof, error } => {
+                if self.active_file == Some(id)
+                    && let Some(watch) = self.watch.take()
+                    && eof
+                {
+                    self.history.finish(&watch);
+                    self.save_history(None);
+                }
                 if (eof || error.is_some())
                     && self.live.as_ref().is_some_and(|live| live.clip_id == id)
                 {
@@ -1932,6 +2037,7 @@ impl App {
         let mut last_metadata = Instant::now();
         let mut last_frame = Instant::now() - Duration::from_secs(1);
         let mut last_launch_poll = last_frame;
+        let mut last_checkpoint = last_frame;
         #[cfg(windows)]
         let mut dark_hwnd = None;
         loop {
@@ -1988,6 +2094,13 @@ impl App {
                 last_metadata = Instant::now();
             }
             let timing = Timings::read(&self.mpv);
+            if let Some(watch) = &mut self.watch {
+                watch.reached(timing.position);
+            }
+            if self.watch.is_some() && last_checkpoint.elapsed() >= Duration::from_secs(5) {
+                last_checkpoint = Instant::now();
+                self.save_history(self.mpv.playback_position());
+            }
             if self.live.as_ref().is_some_and(|preview| {
                 self.mpv.get("eof-reached").as_bool() == Some(true)
                     && self
@@ -2143,7 +2256,10 @@ impl App {
                     after: &input.text[input.cursor..],
                     all: input.all,
                     invalid: input.invalid,
+                    recent: &input.recent,
+                    history_offset: input.history_offset,
                 }),
+                resume: self.resume_offer(),
                 paused: self.timing.paused,
                 muted: self.timing.muted,
                 repeat_one: self.timing.repeat_one,
@@ -2208,6 +2324,7 @@ impl App {
             }
             self.frame = Some(frame);
         }
+        self.save_history(None);
     }
 }
 
@@ -2347,6 +2464,12 @@ fn entry(
     let devices = Devices::discover();
     let mpv = Engine::create(Some(&input), false, devices.renderer.as_deref())?;
     mpv.watch_playlist()?;
+    let history = if playback.is_some() {
+        mpv.watch_unload()?;
+        History::open()
+    } else {
+        History::default()
+    };
     mpv.command(&[
         "define-section",
         "coffee-subtitle-font",
@@ -2403,6 +2526,8 @@ fn entry(
         photos: None,
         live: None,
         stream: None,
+        history,
+        watch: None,
         subtitles,
         fonts: fonts::Catalog::default(),
         font_query: String::new(),

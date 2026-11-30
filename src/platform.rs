@@ -280,9 +280,16 @@ mod cocoa_launch {
     use objc2::{
         DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
     };
-    use objc2_app_kit::{NSApplication, NSApplicationDelegate};
+    use objc2_app_kit::{NSApplication, NSApplicationDelegate, NSApplicationTerminateReply};
     use objc2_foundation::{NSArray, NSNotification, NSObject, NSObjectProtocol, NSURL};
-    use std::{cell::RefCell, sync::mpsc::Sender};
+    use std::{
+        cell::RefCell,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc::Sender,
+        },
+    };
 
     type Start = Box<dyn FnOnce(Vec<String>) + Send>;
 
@@ -290,6 +297,7 @@ mod cocoa_launch {
         start: Option<Start>,
         startup_files: Vec<String>,
         input: Sender<crate::Input>,
+        terminating: Arc<AtomicBool>,
     }
 
     define_class!(
@@ -303,6 +311,19 @@ mod cocoa_launch {
         unsafe impl NSObjectProtocol for Delegate {}
 
         unsafe impl NSApplicationDelegate for Delegate {
+            #[unsafe(method(applicationShouldTerminate:))]
+            fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
+                let state = self.ivars().borrow();
+                // A Dock or application-menu Quit must flush the current
+                // position before AppKit tears down the event loop.
+                state.terminating.store(true, Ordering::Release);
+                if state.start.is_none() && state.input.send(crate::Input::Quit).is_ok() {
+                    NSApplicationTerminateReply::TerminateLater
+                } else {
+                    NSApplicationTerminateReply::TerminateNow
+                }
+            }
+
             #[unsafe(method(application:openURLs:))]
             fn open_urls(&self, _app: &NSApplication, urls: &NSArray<NSURL>) {
                 let files = (0..urls.count()).filter_map(|index| {
@@ -327,9 +348,18 @@ mod cocoa_launch {
                 let mut state = self.ivars().borrow_mut();
                 if let Some(run) = state.start.take() {
                     let files = std::mem::take(&mut state.startup_files);
+                    let terminating = state.terminating.clone();
                     std::thread::spawn(move || {
                         run(files);
-                        std::process::exit(0);
+                        if terminating.load(Ordering::Acquire) {
+                            dispatch2::DispatchQueue::main().exec_async(|| {
+                                let marker = MainThreadMarker::new().expect("AppKit main queue");
+                                NSApplication::sharedApplication(marker)
+                                    .replyToApplicationShouldTerminate(true);
+                            });
+                        } else {
+                            std::process::exit(0);
+                        }
                     });
                 }
             }
@@ -346,6 +376,7 @@ mod cocoa_launch {
                 start: Some(Box::new(start)),
                 startup_files: Vec::new(),
                 input,
+                terminating: Arc::default(),
             }));
             unsafe { msg_send![super(delegate), init] }
         }

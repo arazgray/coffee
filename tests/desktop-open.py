@@ -74,7 +74,8 @@ with tempfile.TemporaryDirectory(prefix="coffee-open-", dir="/tmp") as name:
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=red:s=32x24",
                     "-threads", "1", "-frames:v", "1", red], check=True)
     write_psd(blue, 32, 24)
-    overrides = {"MPVBUNDLE": "true", "XDG_RUNTIME_DIR": name,
+    overrides = {"MPVBUNDLE": "true", "XDG_RUNTIME_DIR": name, "HOME": name,
+                 "XDG_STATE_HOME": str(root / "state"), "XDG_CONFIG_HOME": str(root / "config"),
                  "COFFEE_LIBMPV": shim, "COFFEE_TEST_PROVIDER": provider,
                  "COFFEE_TEST_IPC_DIR": str(sockets)}
     env = {**os.environ, **overrides}

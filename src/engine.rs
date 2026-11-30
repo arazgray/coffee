@@ -13,6 +13,7 @@ use std::{
 type Handle = *mut c_void;
 const MPV_FORMAT_NODE: c_int = 6;
 const PLAYLIST_OBSERVER: u64 = 1;
+const UNLOAD_HOOK: u64 = 2;
 
 #[repr(C)]
 union NodeData {
@@ -74,6 +75,7 @@ pub enum Event {
     Shutdown,
     Start(i64),
     Loaded,
+    Unloading(Option<PlaybackPosition>),
     FrameReady,
     End {
         id: i64,
@@ -85,6 +87,12 @@ pub enum Event {
     PlaylistChanged,
     TextInput(String),
     Changed,
+}
+
+pub struct PlaybackPosition {
+    pub seconds: f64,
+    pub duration: f64,
+    pub finished: bool,
 }
 
 pub enum PointerEvent {
@@ -412,11 +420,36 @@ impl Engine {
         if stream < 0 {
             return Err(mpv.api.error(stream));
         }
-        let hook = unsafe { (mpv.api.hook_add)(mpv.handle, 0, c"on_load".as_ptr(), 50) };
-        if hook < 0 {
-            return Err(mpv.api.error(hook));
-        }
+        mpv.add_hook(0, c"on_load")?;
         Ok(mpv)
+    }
+
+    fn add_hook(&self, id: u64, name: &CStr) -> Result<(), String> {
+        let code = unsafe { (self.api.hook_add)(self.handle, id, name.as_ptr(), 50) };
+        if code < 0 {
+            return Err(self.api.error(code));
+        }
+        Ok(())
+    }
+
+    pub fn watch_unload(&self) -> Result<(), String> {
+        self.add_hook(UNLOAD_HOOK, c"on_unload")
+    }
+
+    pub fn fully_seekable(&self) -> bool {
+        self.get("seekable").as_bool() == Some(true)
+            && self.get("partially-seekable").as_bool() != Some(true)
+    }
+
+    pub fn playback_position(&self) -> Option<PlaybackPosition> {
+        if !self.fully_seekable() {
+            return None;
+        }
+        Some(PlaybackPosition {
+            seconds: self.get("time-pos").as_f64()?,
+            duration: self.get("duration").as_f64()?,
+            finished: self.get("eof-reached").as_bool() == Some(true),
+        })
     }
 
     fn option(&self, key: &str, value: &str) -> Result<(), String> {
@@ -625,9 +658,16 @@ impl Engine {
             22 if event.reply_userdata == PLAYLIST_OBSERVER => Event::PlaylistChanged,
             25 => {
                 let id = unsafe { event.data.cast::<Hook>().as_ref()?.id };
-                self.prepare_image_source();
+                let result = if event.reply_userdata == UNLOAD_HOOK {
+                    // Read the outgoing item while the core is still holding
+                    // its demuxer and exact playback position.
+                    Event::Unloading(self.playback_position())
+                } else {
+                    self.prepare_image_source();
+                    Event::Changed
+                };
                 unsafe { (self.api.hook_continue)(self.handle, id) };
-                Event::Changed
+                result
             }
             _ => Event::Changed,
         })

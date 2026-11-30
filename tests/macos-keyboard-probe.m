@@ -8,6 +8,12 @@ static NSWindow *probe_window;
 static unsigned last_id;
 
 static void post_key(void) {
+    const char *quit = getenv("COFFEE_TEST_QUIT");
+    if (quit && access(quit, F_OK) == 0) {
+        unlink(quit);
+        [NSApp terminate:nil];
+        return;
+    }
     NSWindow *key_window = NSApp.keyWindow;
     if (NSApp.modalWindow || key_window.sheetParent || [key_window isKindOfClass:NSSavePanel.class]) {
         // The Cmd+O check runs last; acknowledge the real file panel.

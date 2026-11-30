@@ -42,13 +42,15 @@ class Mpv:
 with tempfile.TemporaryDirectory(prefix="coffee-keys-", dir="/tmp") as folder:
     root = Path(folder)
     app, shim, provider = sys.argv[1:]
-    video, ipc, key, modal = (root / name for name in ("fixture.mp4", "ipc", "key", "modal"))
+    video, ipc, key, modal, quit_app = (
+        root / name for name in ("fixture.mp4", "ipc", "key", "modal", "quit"))
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=320x180:r=24:d=60",
                     "-f", "lavfi", "-i", "sine=frequency=440:duration=60", "-c:v", "mpeg4",
                     "-g", "12", "-c:a", "aac", "-shortest", video], check=True)
-    env = {**os.environ, "MPVBUNDLE": "true", "XDG_RUNTIME_DIR": folder, "COFFEE_LIBMPV": shim,
+    env = {**os.environ, "MPVBUNDLE": "true", "XDG_RUNTIME_DIR": folder, "HOME": folder,
+           "COFFEE_LIBMPV": shim,
            "COFFEE_TEST_PROVIDER": provider, "COFFEE_TEST_IPC": str(ipc),
-           "COFFEE_TEST_KEY": str(key), "COFFEE_TEST_MODAL": str(modal)}
+           "COFFEE_TEST_KEY": str(key), "COFFEE_TEST_MODAL": str(modal), "COFFEE_TEST_QUIT": str(quit_app)}
     with (root / "player.log").open("w") as log:
         player = subprocess.Popen([app, video], env=env, stdout=log, stderr=subprocess.STDOUT)
         try:
@@ -90,9 +92,17 @@ with tempfile.TemporaryDirectory(prefix="coffee-keys-", dir="/tmp") as folder:
                 if prop == "pause":
                     set_("pause", True)
 
+            mpv.call("seek", 22.125, "absolute+exact")
+            wait(lambda: not get("seeking") and near(22.125), "Final seek failed")
             press(10, 31, "o", command=True)
             wait(modal.is_file, "Command+O did not open the macOS file panel")
             print("Command+O opened the macOS file panel", flush=True)
+            quit_app.touch()
+            assert player.wait(timeout=10) == 0
+            history = root / "Library" / "Application Support" / "coffee" / "playback-history.json"
+            marks = json.loads(history.read_text())["positions"]
+            assert len(marks) == 1 and abs(marks[0]["seconds"] - 22.125) < .15, marks
+            print("Native AppKit Quit saved the last playback position", flush=True)
         finally:
             if player.poll() is None:
                 player.terminate()
