@@ -20,15 +20,15 @@
 
 ## Download
 
-**Coffee 1.9** · [Latest release](https://github.com/arazgray/coffee/releases/latest) · [SHA-256 checksums](https://github.com/arazgray/coffee/releases/download/v1.9/SHA256SUMS.txt)
+**Coffee 1.10** · [Latest release](https://github.com/arazgray/coffee/releases/latest) · [SHA-256 checksums](https://github.com/arazgray/coffee/releases/download/v1.10/SHA256SUMS.txt)
 
 | OS | Architecture |
 | --- | --- |
-| Linux — Ubuntu, Kubuntu, Debian (`.deb`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.9/coffee-1.9.0-amd64.deb) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.9/coffee-1.9.0-arm64.deb) |
-| Linux — Fedora (`.rpm`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.9/coffee-media-player-1.9.0-1.x86_64.rpm) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.9/coffee-media-player-1.9.0-1.aarch64.rpm) |
-| Linux — Arch and other distributions (`.tar.gz`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.9/coffee-1.9.0-linux-x86_64.tar.gz) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.9/coffee-1.9.0-linux-aarch64.tar.gz) |
-| macOS (`.zip`) | [Apple Silicon (ARM64)](https://github.com/arazgray/coffee/releases/download/v1.9/coffee-1.9.0-macos-arm64.zip) · [Intel (x86-64)](https://github.com/arazgray/coffee/releases/download/v1.9/coffee-1.9.0-macos-x86_64.zip) |
-| Windows (`.zip`) | [x64](https://github.com/arazgray/coffee/releases/download/v1.9/coffee-1.9.0-windows-x86_64.zip) |
+| Linux — Ubuntu, Kubuntu, Debian (`.deb`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.10/coffee-1.10.0-amd64.deb) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.10/coffee-1.10.0-arm64.deb) |
+| Linux — Fedora (`.rpm`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.10/coffee-media-player-1.10.0-1.x86_64.rpm) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.10/coffee-media-player-1.10.0-1.aarch64.rpm) |
+| Linux — Arch and other distributions (`.tar.gz`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.10/coffee-1.10.0-linux-x86_64.tar.gz) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.10/coffee-1.10.0-linux-aarch64.tar.gz) |
+| macOS (`.zip`) | [Apple Silicon (ARM64)](https://github.com/arazgray/coffee/releases/download/v1.10/coffee-1.10.0-macos-arm64.zip) · [Intel (x86-64)](https://github.com/arazgray/coffee/releases/download/v1.10/coffee-1.10.0-macos-x86_64.zip) |
+| Windows (`.zip`) | [x64](https://github.com/arazgray/coffee/releases/download/v1.10/coffee-1.10.0-windows-x86_64.zip) |
 
 ## Install
 
@@ -49,6 +49,7 @@ To build from source, install Rust and run `cargo test --locked` and `cargo buil
 - Opening or dropping a photo creates a separate viewer without interrupting music or video.
 - **Repeat One**, just before the volume button, loops the current video or song without advancing the queue. Click it again to turn it off.
 - The **gear icon** opens playback settings, including HDR, decoder, and rendering. Use **−** and **+** around the current speed to step down or up from **1.0×**. The range is **−64×** (reverse) to **64×** (forward). Reverse is available for seekable media and uses software decoding for video. Some formats play more slowly in reverse, and embedded subtitles may not show.
+- **Audio Tracks** and **Subtitles** have separate delay controls. Use **−** to bring the sound or captions forward and **+** to delay them, in **50 ms** steps. Click the delay value to reset it to zero. Delays apply only to the current file.
 - Hover over the seek bar to see the timestamp and a thumbnail. Coffee builds a small thumbnail index in the background when you open a local video, so previews update as you move. An uncached area may take a moment on first hover. Hovering does not seek. Thumbnails use FFmpeg; seekable streams or unavailable frames show the timestamp without a thumbnail.
 - With the player focused, use **Space** or **K** to play or pause, the **arrow keys** to seek or adjust volume, and **F** or **Enter** for fullscreen. On macOS, **Command+O** opens files.
 - Open a photo to browse nearby images with **Previous** and **Next**. Photos switch without a fade or hiding the controls. Coffee preloads five photos on each side and their Live clips in the background, prioritizing the current Live clip. The RAM cache is bounded at 256 MiB (128 MiB per file); uncached files still open normally.

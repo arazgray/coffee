@@ -54,13 +54,13 @@ impl PhotoZoom {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SpeedStep {
+pub enum Step {
     Decrease,
     Increase,
 }
 
-impl SpeedStep {
-    pub fn next(self, speed: f64, seekable: bool) -> Option<f64> {
+impl Step {
+    pub fn next_speed(self, speed: f64, seekable: bool) -> Option<f64> {
         // Quarter steps around normal speed, then larger steps so the
         // extremes are reachable without hundreds of clicks.
         const STOPS: &[f64] = &[
@@ -77,6 +77,60 @@ impl SpeedStep {
         match self {
             Self::Increase => choices.find(|&rate| rate > speed + 0.0001),
             Self::Decrease => choices.rfind(|&rate| rate < speed - 0.0001),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DelayTrack {
+    Audio,
+    Subtitle,
+}
+
+impl DelayTrack {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Audio => "Audio delay",
+            Self::Subtitle => "Subtitle delay",
+        }
+    }
+
+    pub fn property(self) -> &'static str {
+        match self {
+            Self::Audio => "audio-delay",
+            Self::Subtitle => "sub-delay",
+        }
+    }
+
+    pub fn current(self, mpv: &Engine) -> SyncDelay {
+        let seconds = mpv.get(self.property()).as_f64().unwrap_or_default();
+        SyncDelay((seconds * 1000.0).round() as i32)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncDelay(i32);
+
+impl SyncDelay {
+    pub fn advance(self, step: Step) -> Option<Self> {
+        let delta = match step {
+            Step::Decrease => -50,
+            Step::Increase => 50,
+        };
+        const LIMIT_MS: i32 = 30_000;
+        let next = self.0.saturating_add(delta).clamp(-LIMIT_MS, LIMIT_MS);
+        (next != self.0).then_some(Self(next))
+    }
+
+    pub fn seconds(self) -> f64 {
+        f64::from(self.0) / 1000.0
+    }
+
+    pub fn label(self) -> String {
+        match self.0.cmp(&0) {
+            std::cmp::Ordering::Less => format!("−{} ms", self.0.unsigned_abs()),
+            std::cmp::Ordering::Equal => "0 ms".into(),
+            std::cmp::Ordering::Greater => format!("+{} ms", self.0),
         }
     }
 }
@@ -429,17 +483,32 @@ mod tests {
 
     #[test]
     fn speed_stepper_uses_quarter_steps_near_normal_and_is_bounded() {
-        use SpeedStep::*;
-        assert_eq!(Increase.next(1.0, true), Some(1.25));
-        assert_eq!(Increase.next(1.25, true), Some(1.5));
-        assert_eq!(Decrease.next(1.0, true), Some(0.75));
-        assert_eq!(Decrease.next(0.25, true), Some(-0.25));
-        assert_eq!(Increase.next(-0.25, true), Some(0.25));
-        assert_eq!(Decrease.next(0.25, false), None);
-        assert_eq!(Increase.next(48.0, true), Some(64.0));
-        assert_eq!(Decrease.next(-48.0, true), Some(-64.0));
-        assert_eq!(Increase.next(64.0, true), None);
-        assert_eq!(Decrease.next(-64.0, true), None);
+        use Step::*;
+        assert_eq!(Increase.next_speed(1.0, true), Some(1.25));
+        assert_eq!(Increase.next_speed(1.25, true), Some(1.5));
+        assert_eq!(Decrease.next_speed(1.0, true), Some(0.75));
+        assert_eq!(Decrease.next_speed(0.25, true), Some(-0.25));
+        assert_eq!(Increase.next_speed(-0.25, true), Some(0.25));
+        assert_eq!(Decrease.next_speed(0.25, false), None);
+        assert_eq!(Increase.next_speed(48.0, true), Some(64.0));
+        assert_eq!(Decrease.next_speed(-48.0, true), Some(-64.0));
+        assert_eq!(Increase.next_speed(64.0, true), None);
+        assert_eq!(Decrease.next_speed(-64.0, true), None);
+    }
+
+    #[test]
+    fn sync_delay_uses_signed_50_millisecond_steps_and_returns_to_zero() {
+        let zero = SyncDelay::default();
+        let earlier = zero.advance(Step::Decrease).unwrap();
+        let later = zero.advance(Step::Increase).unwrap();
+        assert_eq!(earlier.label(), "−50 ms");
+        assert_eq!(later.label(), "+50 ms");
+        assert_eq!(earlier.seconds(), -0.05);
+        assert_eq!(later.seconds(), 0.05);
+        assert_eq!(earlier.advance(Step::Increase), Some(zero));
+        assert_eq!(later.advance(Step::Decrease), Some(zero));
+        assert_eq!(SyncDelay(30_000).advance(Step::Increase), None);
+        assert_eq!(SyncDelay(-30_000).advance(Step::Decrease), None);
     }
 
     #[test]

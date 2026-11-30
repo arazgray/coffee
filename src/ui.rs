@@ -3,7 +3,10 @@ use crate::{
     gpu::{DecodeChoice, DecoderGpu},
     prepare::{Method, Status},
     scale::{PERCENT, pixels},
-    state::{Hdr, Kind, Media, PhotoZoom, RenderMode, SpeedStep, display_name, is_stream, time},
+    state::{
+        DelayTrack, Hdr, Kind, Media, PhotoZoom, RenderMode, Step, SyncDelay, display_name,
+        is_stream, time,
+    },
     subtitles::{CaptionStyle, Direction, ENCODINGS, Encoding},
 };
 use std::fmt::Write;
@@ -85,7 +88,8 @@ pub enum Action {
     SubtitleDirection(Direction),
     SubtitleEncoding(Encoding),
     SubtitleFont(Option<usize>),
-    Speed(SpeedStep),
+    Speed(Step),
+    Delay(DelayTrack, Option<Step>),
     Quality(&'static str),
     Hdr(Hdr),
     Decode(DecodeChoice),
@@ -498,6 +502,7 @@ pub struct View<'a> {
     pub render_mode: RenderMode,
     pub fast_render: bool,
     pub speed: f64,
+    pub sync_delay: SyncDelay,
     pub seekable: bool,
     pub quality: &'a str,
     pub toast: &'a str,
@@ -1461,15 +1466,22 @@ struct Row {
     action: Option<Action>,
     active: bool,
     remove: Option<usize>,
-    speed_stepper: bool,
+    stepper: Option<Stepper>,
 }
+
+#[derive(Clone, Copy)]
+enum Stepper {
+    Speed,
+    Delay(DelayTrack),
+}
+
 fn row(label: impl Into<String>, action: Action) -> Row {
     Row {
         label: label.into(),
         action: Some(action),
         active: false,
         remove: None,
-        speed_stepper: false,
+        stepper: None,
     }
 }
 fn note(label: impl Into<String>) -> Row {
@@ -1478,7 +1490,7 @@ fn note(label: impl Into<String>) -> Row {
         action: None,
         active: false,
         remove: None,
-        speed_stepper: false,
+        stepper: None,
     }
 }
 fn selected(label: impl Into<String>, action: Action, active: bool) -> Row {
@@ -1487,7 +1499,14 @@ fn selected(label: impl Into<String>, action: Action, active: bool) -> Row {
         action: Some(action),
         active,
         remove: None,
-        speed_stepper: false,
+        stepper: None,
+    }
+}
+
+fn stepper(control: Stepper) -> Row {
+    Row {
+        stepper: Some(control),
+        ..note("")
     }
 }
 
@@ -1497,9 +1516,9 @@ fn speed_label(speed: f64) -> String {
     format!("{}{display}×", if speed < 0.0 { "−" } else { "" })
 }
 
-fn speed_buttons(f: &mut Frame, v: View<'_>, row: Rect) {
+fn stepper_buttons(f: &mut Frame, v: View<'_>, row: Rect, control: Stepper) {
     let width = row.w.min(pixels(158));
-    let r = Rect::new(row.x + (row.w - width) / 2, row.y, width, row.h);
+    let r = Rect::new(row.x, row.y, width, row.h);
     f.rect(r, 6, LINE, 0);
     f.rect(
         Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 2),
@@ -1509,24 +1528,47 @@ fn speed_buttons(f: &mut Frame, v: View<'_>, row: Rect) {
     );
     let side = pixels(38).min(r.w / 4);
     for (step, icon, x, divider) in [
-        (SpeedStep::Decrease, "Minus", r.x + 1, r.x + 1 + side),
+        (Step::Decrease, "Minus", r.x + 1, r.x + 1 + side),
         (
-            SpeedStep::Increase,
+            Step::Increase,
             "Plus",
             r.x + r.w - side - 1,
             r.x + r.w - side - 2,
         ),
     ] {
+        let (action, enabled) = match control {
+            Stepper::Speed => (
+                Action::Speed(step),
+                step.next_speed(v.speed, v.seekable).is_some(),
+            ),
+            Stepper::Delay(track) => (
+                Action::Delay(track, Some(step)),
+                v.sync_delay.advance(step).is_some(),
+            ),
+        };
         f.icon_button(
             Rect::new(x, r.y + 1, side, r.h - 2),
             icon,
             v,
             false,
-            step.next(v.speed, v.seekable).is_some(),
-            Action::Speed(step),
+            enabled,
+            action,
         );
         f.rect(Rect::new(divider, r.y + 5, 1, r.h - 10), 0, LINE, 0);
     }
+    let value = match control {
+        Stepper::Speed => speed_label(v.speed),
+        Stepper::Delay(track) => {
+            if v.sync_delay != SyncDelay::default() {
+                let reset = Rect::new(r.x + side + 2, r.y + 1, r.w - 2 * side - 4, r.h - 2);
+                if reset.contains(v.mouse) {
+                    f.rect(reset, 4, "31251D", 0);
+                }
+                f.hit(reset, Action::Delay(track, None));
+            }
+            v.sync_delay.label()
+        }
+    };
     f.text(
         r.x + r.w / 2,
         r.y + r.h / 2,
@@ -1534,7 +1576,7 @@ fn speed_buttons(f: &mut Frame, v: View<'_>, row: Rect) {
         5,
         ACCENT,
         true,
-        &speed_label(v.speed),
+        &value,
     );
 }
 
@@ -1610,6 +1652,15 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
         }
         Menu::Audio | Menu::Subtitles => {
             let audio = menu == Menu::Audio;
+            if matches!(v.media.kind, Kind::Video | Kind::Music) && !v.live_playing {
+                let track = if audio {
+                    DelayTrack::Audio
+                } else {
+                    DelayTrack::Subtitle
+                };
+                rows.extend([note(track.label()), stepper(Stepper::Delay(track))]);
+            }
+            let track_start = rows.len();
             if !audio {
                 rows.push(row("Off", Action::Subtitles(0)));
             }
@@ -1630,7 +1681,7 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
                         )
                     }),
             );
-            if audio && rows.is_empty() {
+            if audio && rows.len() == track_start {
                 rows.push(note("No selectable audio tracks."));
             }
             if !audio {
@@ -1689,10 +1740,7 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
                 } else {
                     "Speed · reverse needs a seekable file"
                 }));
-                rows.push(Row {
-                    speed_stepper: true,
-                    ..note("")
-                });
+                rows.push(stepper(Stepper::Speed));
             }
             if v.media.kind != Kind::Music {
                 rows.extend([
@@ -1952,8 +2000,9 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
     for (i, item) in rows.into_iter().skip(scroll).take(end - scroll).enumerate() {
         let row_y = y + header - pixels(4) + i as i32 * row_height;
         let r = Rect::new(x + pixels(5), row_y, width - pixels(10), pixels(26));
-        if item.speed_stepper {
-            speed_buttons(f, v, r);
+        if let Some(stepper) = item.stepper {
+            let inset = pixels(13) - pixels(5);
+            stepper_buttons(f, v, Rect::new(r.x + inset, r.y, r.w - inset, r.h), stepper);
             continue;
         }
         if item.active || (r.contains(v.mouse) && item.action.is_some()) {
@@ -2242,6 +2291,7 @@ mod tests {
             render_mode: RenderMode::Auto,
             fast_render: false,
             speed: 1.0,
+            sync_delay: SyncDelay::default(),
             seekable: true,
             quality: "max",
             toast: "",
@@ -2466,8 +2516,8 @@ mod tests {
             );
         }
         for action in [
-            Action::Speed(SpeedStep::Decrease),
-            Action::Speed(SpeedStep::Increase),
+            Action::Speed(Step::Decrease),
+            Action::Speed(Step::Increase),
             Action::Hdr(Hdr::Prefer),
         ] {
             assert!(frame.hits.iter().any(|(_, a)| *a == action));
@@ -2479,12 +2529,70 @@ mod tests {
             !draw(view)
                 .hits
                 .iter()
-                .any(|(_, a)| *a == Action::Speed(SpeedStep::Decrease))
+                .any(|(_, a)| *a == Action::Speed(Step::Decrease))
         );
         assert!(frame.osd().lines().any(|line| line.ends_with("1.0×")));
         assert_eq!(speed_label(1.25), "1.25×");
         assert_eq!(speed_label(1.5), "1.5×");
         assert_eq!(speed_label(-64.0), "−64.0×");
+    }
+
+    #[test]
+    fn speed_and_delay_steppers_have_the_same_left_inset() {
+        let media = Media {
+            kind: Kind::Video,
+            ..Default::default()
+        };
+        let mut view = video(&media);
+        view.sync_delay = SyncDelay::default().advance(Step::Increase).unwrap();
+        for (menu, minus, plus, label) in [
+            (
+                Menu::Playback,
+                Action::Speed(Step::Decrease),
+                Action::Speed(Step::Increase),
+                "1.0×",
+            ),
+            (
+                Menu::Audio,
+                Action::Delay(DelayTrack::Audio, Some(Step::Decrease)),
+                Action::Delay(DelayTrack::Audio, Some(Step::Increase)),
+                "+50 ms",
+            ),
+            (
+                Menu::Subtitles,
+                Action::Delay(DelayTrack::Subtitle, Some(Step::Decrease)),
+                Action::Delay(DelayTrack::Subtitle, Some(Step::Increase)),
+                "+50 ms",
+            ),
+        ] {
+            view.menu = Some(menu);
+            let frame = draw(view);
+            let hit = |action| frame.hits.iter().find(|(_, a)| *a == action).unwrap().0;
+            let bounds = hit(Action::Scroll(0));
+            let left = hit(minus);
+            let right = hit(plus);
+            assert_eq!(left.x, bounds.x + pixels(13) + 1);
+            assert_eq!(right.x + right.w, left.x + pixels(158) - 2);
+            assert_eq!(left.y, right.y);
+            assert!(frame.osd().lines().any(|line| line.ends_with(label)));
+            if let Some(track) = match menu {
+                Menu::Audio => Some(DelayTrack::Audio),
+                Menu::Subtitles => Some(DelayTrack::Subtitle),
+                _ => None,
+            } {
+                assert!(
+                    frame
+                        .osd()
+                        .lines()
+                        .any(|line| line.ends_with(track.label()))
+                );
+                let reset = hit(Action::Delay(track, None));
+                let point = frame
+                    .layout
+                    .physical_point((reset.x + reset.w / 2, reset.y + reset.h / 2));
+                assert_eq!(frame.at(point), Action::Delay(track, None));
+            }
+        }
     }
 
     #[test]

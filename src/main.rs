@@ -24,7 +24,8 @@ use gpu::{DecodeChoice, Devices};
 use launch::{Mode as OpenMode, Request as OpenRequest};
 use photos::{PanBounds, PhotoFolder};
 use state::{
-    Hdr, Kind, Media, PhotoZoom, RenderMode, SpeedStep, display_name, image_path, is_stream,
+    DelayTrack, Hdr, Kind, Media, PhotoZoom, RenderMode, Step, SyncDelay, display_name, image_path,
+    is_stream,
 };
 #[cfg(target_os = "linux")]
 use std::process::Command;
@@ -749,14 +750,14 @@ impl App {
         }
     }
 
-    fn step_playback_speed(&mut self, step: SpeedStep) -> Result<(), String> {
+    fn step_playback_speed(&mut self, step: Step) -> Result<(), String> {
         if !matches!(self.media.kind, Kind::Video | Kind::Music) || self.live.is_some() {
             return Ok(());
         }
         let was_reverse = self.mpv.get("play-direction").as_str() == Some("backward");
         let current = self.mpv.get("speed").as_f64().unwrap_or(1.0);
         let current = if was_reverse { -current } else { current };
-        let Some(speed) = step.next(current, self.timing.seekable) else {
+        let Some(speed) = step.next_speed(current, self.timing.seekable) else {
             return Ok(());
         };
         let reverse = speed < 0.0;
@@ -795,6 +796,24 @@ impl App {
                 &(self.timing.duration - 0.1).to_string(),
                 "absolute+exact",
             ])?;
+        }
+        Ok(())
+    }
+
+    fn adjust_delay(&self, track: DelayTrack, step: Option<Step>) -> Result<(), String> {
+        if !matches!(self.media.kind, Kind::Video | Kind::Music) || self.live.is_some() {
+            return Ok(());
+        }
+        let current = track.current(&self.mpv);
+        let delay = match step {
+            Some(step) => current.advance(step),
+            None => Some(SyncDelay::default()),
+        };
+        if let Some(delay) = delay.filter(|delay| *delay != current) {
+            self.mpv.set(
+                &format!("file-local-options/{}", track.property()),
+                &format!("{:.3}", delay.seconds()),
+            )?;
         }
         Ok(())
     }
@@ -1507,6 +1526,7 @@ impl App {
             Action::Audio(id) => self.mpv.set("aid", &id.to_string()),
             Action::Subtitles(id) => self.subtitles.select(&self.mpv, id),
             Action::Speed(step) => self.step_playback_speed(step),
+            Action::Delay(track, step) => self.adjust_delay(track, step),
             Action::Quality(bitrate) => {
                 self.quality = bitrate;
                 self.mpv.set("hls-bitrate", bitrate).and_then(|_| {
@@ -2155,6 +2175,11 @@ impl App {
                     -self.timing.speed
                 } else {
                     self.timing.speed
+                },
+                sync_delay: match self.menu {
+                    Some(Menu::Audio) => DelayTrack::Audio.current(&self.mpv),
+                    Some(Menu::Subtitles) => DelayTrack::Subtitle.current(&self.mpv),
+                    _ => SyncDelay::default(),
                 },
                 seekable: self.timing.seekable,
                 quality: self.quality,
