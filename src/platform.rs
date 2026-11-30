@@ -280,24 +280,33 @@ mod cocoa_launch {
     use objc2::{
         DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
     };
-    use objc2_app_kit::{NSApplication, NSApplicationDelegate, NSApplicationTerminateReply};
-    use objc2_foundation::{NSArray, NSNotification, NSObject, NSObjectProtocol, NSURL};
+    use objc2_app_kit::{
+        NSApplication, NSApplicationDelegate, NSApplicationTerminateReply, NSModalPanelRunLoopMode,
+    };
+    use objc2_foundation::{
+        NSArray, NSNotification, NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes,
+        NSTimer, NSURL,
+    };
     use std::{
         cell::RefCell,
+        ptr::NonNull,
         sync::{
             Arc,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicU8, Ordering},
             mpsc::Sender,
         },
     };
 
     type Start = Box<dyn FnOnce(Vec<String>) + Send>;
+    const RUNNING: u8 = 0;
+    const STOPPING: u8 = 1;
+    const STOPPED: u8 = 2;
 
     pub(super) struct State {
         start: Option<Start>,
         startup_files: Vec<String>,
         input: Sender<crate::Input>,
-        terminating: Arc<AtomicBool>,
+        shutdown: Arc<AtomicU8>,
     }
 
     define_class!(
@@ -316,12 +325,35 @@ mod cocoa_launch {
                 let state = self.ivars().borrow();
                 // A Dock or application-menu Quit must flush the current
                 // position before AppKit tears down the event loop.
-                state.terminating.store(true, Ordering::Release);
-                if state.start.is_none() && state.input.send(crate::Input::Quit).is_ok() {
-                    NSApplicationTerminateReply::TerminateLater
-                } else {
-                    NSApplicationTerminateReply::TerminateNow
+                if state.start.is_some() {
+                    return NSApplicationTerminateReply::TerminateNow;
                 }
+                match state.shutdown.compare_exchange(
+                    RUNNING, STOPPING, Ordering::AcqRel, Ordering::Acquire,
+                ) {
+                    Ok(_) => {}
+                    Err(STOPPING) => return NSApplicationTerminateReply::TerminateLater,
+                    Err(_) => return NSApplicationTerminateReply::TerminateNow,
+                }
+                if state.input.send(crate::Input::Quit).is_err() {
+                    return NSApplicationTerminateReply::TerminateNow;
+                }
+                // AppKit waits in NSModalPanelRunLoopMode after TerminateLater.
+                let shutdown = state.shutdown.clone();
+                let reply = block2::RcBlock::new(move |timer: NonNull<NSTimer>| {
+                    if shutdown.load(Ordering::Acquire) == STOPPED {
+                        unsafe { timer.as_ref() }.invalidate();
+                        let marker = MainThreadMarker::new().expect("AppKit run loop");
+                        NSApplication::sharedApplication(marker).replyToApplicationShouldTerminate(true);
+                    }
+                });
+                unsafe {
+                    let timer = NSTimer::timerWithTimeInterval_repeats_block(0.025, true, &reply);
+                    let run_loop = NSRunLoop::mainRunLoop();
+                    run_loop.addTimer_forMode(&timer, NSRunLoopCommonModes);
+                    run_loop.addTimer_forMode(&timer, NSModalPanelRunLoopMode);
+                }
+                NSApplicationTerminateReply::TerminateLater
             }
 
             #[unsafe(method(application:openURLs:))]
@@ -348,16 +380,10 @@ mod cocoa_launch {
                 let mut state = self.ivars().borrow_mut();
                 if let Some(run) = state.start.take() {
                     let files = std::mem::take(&mut state.startup_files);
-                    let terminating = state.terminating.clone();
+                    let shutdown = state.shutdown.clone();
                     std::thread::spawn(move || {
                         run(files);
-                        if terminating.load(Ordering::Acquire) {
-                            dispatch2::DispatchQueue::main().exec_async(|| {
-                                let marker = MainThreadMarker::new().expect("AppKit main queue");
-                                NSApplication::sharedApplication(marker)
-                                    .replyToApplicationShouldTerminate(true);
-                            });
-                        } else {
+                        if shutdown.swap(STOPPED, Ordering::AcqRel) == RUNNING {
                             std::process::exit(0);
                         }
                     });
@@ -376,7 +402,7 @@ mod cocoa_launch {
                 start: Some(Box::new(start)),
                 startup_files: Vec::new(),
                 input,
-                terminating: Arc::default(),
+                shutdown: Arc::default(),
             }));
             unsafe { msg_send![super(delegate), init] }
         }

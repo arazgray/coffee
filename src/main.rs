@@ -1661,7 +1661,12 @@ impl App {
             }
             Action::Minimize => self.mpv.set("window-minimized", "yes"),
             Action::Maximize => self.mpv.command(&["cycle", "window-maximized"]),
-            Action::Quit => self.mpv.command(&["quit"]),
+            Action::Quit => {
+                if self.watch.is_some() {
+                    self.save_history(self.mpv.playback_position());
+                }
+                self.mpv.command(&["quit"])
+            }
             Action::Clear => {
                 self.stop_slideshow();
                 self.photo_switch = None;
@@ -2023,6 +2028,7 @@ impl App {
                     "media-info" => Action::Menu(Menu::Info),
                     "shortcuts" => Action::Menu(Menu::Shortcuts),
                     "escape" => Action::Escape,
+                    "quit" => Action::Quit,
                     _ => return true,
                 };
                 self.action(action);
@@ -2458,7 +2464,7 @@ fn entry(
     #[cfg(target_os = "macos")]
     let bindings = [
         bindings,
-        "Meta+o script-message kahve open-files\nMeta+q quit\n",
+        "Meta+o script-message kahve open-files\nMeta+q script-message kahve quit\n",
     ]
     .concat();
     fs::write(&input, bindings).map_err(|e| e.to_string())?;
