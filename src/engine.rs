@@ -317,6 +317,7 @@ impl Engine {
             ("load-context-menu", "no"),
             ("ytdl", "no"),
             ("keep-open", "yes"),
+            ("resume-playback", "no"),
             ("image-display-duration", "inf"),
             ("audio-display", "embedded-first"),
             ("cache", "yes"),

@@ -573,7 +573,9 @@ impl App {
         };
         let index = self.mpv.get("playlist-count").as_u64().unwrap_or_default() as usize;
         let (flag, start) = match request.mode {
-            // `append-play` only starts playback when no entry is active.
+            // An early append can let mpv select the first entry while
+            // initializing, but still leave the core idle.
+            OpenMode::Play if index == 0 => ("replace", Some(0)),
             OpenMode::Play => ("append", Some(index)),
             OpenMode::Add => ("append-play", None),
             OpenMode::Replace(current) => ("replace", Some(current)),
@@ -585,7 +587,7 @@ impl App {
             }
             if let Some(start) = start {
                 self.menu = None;
-                // The first append to an empty player may already be playing.
+                // A replace already starts the first item.
                 if self.mpv.get("playlist-pos").as_u64() != Some(start as u64) {
                     self.mpv
                         .command(&["playlist-play-index", &start.to_string()])?;
