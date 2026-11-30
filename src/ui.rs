@@ -9,7 +9,7 @@ use crate::{
     },
     subtitles::{CaptionStyle, Direction, ENCODINGS, Encoding},
 };
-use std::fmt::Write;
+use std::{fmt::Write, time::Duration};
 
 include!(concat!(env!("OUT_DIR"), "/osd_paths.rs"));
 
@@ -22,6 +22,7 @@ const ACCENT: &str = "EDAA7B";
 const OPEN_LEFT: i32 = 10;
 const OPEN_WIDTH: i32 = 85;
 const PLAYBACK_WIDTH: i32 = 312;
+const CONTROL_INSET: i32 = pixels(13);
 const SEEK_PREVIEW_WIDTH: i32 = 400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -469,6 +470,7 @@ pub struct View<'a> {
     pub backing_scale: f64,
     pub mouse: (i32, i32),
     pub media: &'a Media,
+    pub opening: Option<Duration>,
     pub photo_position: Option<(usize, usize)>,
     pub live_available: bool,
     pub live_playing: bool,
@@ -616,7 +618,8 @@ pub fn draw(mut v: View<'_>) -> Frame {
     if w < 120 || h < 120 {
         return f;
     }
-    if v.media.kind == Kind::Video
+    if v.opening.is_none()
+        && v.media.kind == Kind::Video
         && let Some(text) = v.caption
     {
         let x = w / 2;
@@ -635,6 +638,10 @@ pub fn draw(mut v: View<'_>) -> Frame {
     let empty = v.media.kind == Kind::Empty;
     if empty {
         f.rect(Rect::new(0, 0, w, h), 0, "0C0B0A", 0);
+    }
+    if let Some(elapsed) = v.opening {
+        loading_bar(&mut f, w, h, elapsed);
+    } else if empty {
         let center = h / 2 - pixels(24);
         f.text(
             w / 2,
@@ -774,12 +781,13 @@ pub fn draw(mut v: View<'_>) -> Frame {
         photo_actions(&mut f, v);
     }
     if let Some(seconds) = v.resume
+        && v.opening.is_none()
         && v.menu.is_none()
         && v.stream.is_none()
     {
         resume_button(&mut f, v, seconds);
     }
-    if v.buffering && !empty && v.menu.is_none() {
+    if v.buffering && v.opening.is_none() && !empty && v.menu.is_none() {
         let status = if is_stream(&v.media.path) {
             "Buffering stream…"
         } else {
@@ -837,6 +845,44 @@ pub fn draw(mut v: View<'_>) -> Frame {
         stream_panel(&mut f, v, stream);
     }
     f
+}
+
+fn loading_bar(f: &mut Frame, w: i32, h: i32, elapsed: Duration) {
+    let width = pixels(220).min(w - 16);
+    let center = w / 2;
+    let y = h / 2;
+    f.rect(
+        Rect::new(center - width / 2, y - pixels(30), width, pixels(60)),
+        pixels(9),
+        PANEL,
+        9,
+    );
+    f.text(
+        center,
+        y - pixels(10),
+        pixels(13),
+        5,
+        TEXT,
+        true,
+        "Loading media…",
+    );
+    let track = Rect::new(
+        center - (width - 32) / 2,
+        y + pixels(11),
+        width - 32,
+        pixels(5),
+    );
+    f.rect(track, 2, LINE, 0);
+    let segment = track.w / 3;
+    let phase = (elapsed.as_millis() % 1_600) as i32;
+    let slide = phase.min(1_600 - phase);
+    let offset = (track.w - segment) * slide / 800;
+    f.rect(
+        Rect::new(track.x + offset, track.y, segment, track.h),
+        2,
+        ACCENT,
+        0,
+    );
 }
 
 fn photo_actions(f: &mut Frame, v: View<'_>) {
@@ -1722,6 +1768,7 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
         _ => (v.w - pixels(20)).min(pixels(390)),
     };
     let mut rows = Vec::new();
+    let mut track_heading = None;
     let title = match menu {
         Menu::Prepare => return,
         Menu::Open => {
@@ -1793,6 +1840,12 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
                 };
                 rows.extend([note(track.label()), stepper(Stepper::Delay(track))]);
             }
+            track_heading = Some(rows.len());
+            rows.push(note(if audio {
+                "Available audio tracks"
+            } else {
+                "Available subtitles"
+            }));
             let track_start = rows.len();
             if !audio {
                 rows.push(row("Off", Action::Subtitles(0)));
@@ -2130,12 +2183,14 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
             &text,
         );
     }
+    let track_rows = matches!(menu, Menu::Audio | Menu::Subtitles);
+    let row_inset = if track_rows { CONTROL_INSET } else { pixels(5) };
     for (i, item) in rows.into_iter().skip(scroll).take(end - scroll).enumerate() {
         let row_y = y + header - pixels(4) + i as i32 * row_height;
-        let r = Rect::new(x + pixels(5), row_y, width - pixels(10), pixels(26));
+        let r = Rect::new(x + row_inset, row_y, width - 2 * row_inset, pixels(26));
         if let Some(stepper) = item.stepper {
-            let inset = pixels(13) - pixels(5);
-            stepper_buttons(f, v, Rect::new(r.x + inset, r.y, r.w - inset, r.h), stepper);
+            let bounds = Rect::new(x + CONTROL_INSET, r.y, width - 2 * CONTROL_INSET, r.h);
+            stepper_buttons(f, v, bounds, stepper);
             continue;
         }
         if item.active || (r.contains(v.mouse) && item.action.is_some()) {
@@ -2153,14 +2208,21 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
         } else {
             28
         });
-        let limit = (((width - reserved) * 100 / PERCENT) / 7).max(4) as usize;
+        let inset_delta = row_inset - pixels(5);
+        let limit = (((width - 2 * inset_delta - reserved) * 100 / PERCENT) / 7).max(4) as usize;
+        let heading = track_heading == Some(i + scroll);
+        let text_x = if track_rows && item.action.is_some() {
+            r.x + pixels(8)
+        } else {
+            x + CONTROL_INSET
+        };
         f.text(
-            x + pixels(13),
+            text_x,
             row_y + pixels(5),
-            pixels(12),
+            pixels(if heading { 11 } else { 12 }),
             7,
             if item.action.is_none() { MUTED } else { TEXT },
-            menu == Menu::Playlist && item.active,
+            heading || (menu == Menu::Playlist && item.active),
             &shorten(&item.label, limit),
         );
         if let Some(action) = item.action {
@@ -2168,7 +2230,7 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
         }
         if item.active {
             f.icon(
-                x + width - pixels(if item.remove.is_some() { 39 } else { 18 }),
+                x + width - inset_delta - pixels(if item.remove.is_some() { 39 } else { 18 }),
                 row_y + pixels(13),
                 pixels(14),
                 "Check",
@@ -2227,9 +2289,10 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
 }
 
 fn subtitle_options(f: &mut Frame, v: View<'_>, x: i32, y: i32, width: i32) {
-    let left = x + pixels(10);
-    let group = pixels(98).min(width - pixels(20));
-    let start = x + width - group - pixels(10);
+    let left = x + CONTROL_INSET;
+    let content_width = width - 2 * CONTROL_INSET;
+    let group = pixels(98).min(content_width);
+    let start = left + content_width - group;
     let label = if v.subtitle_direction.is_none() {
         "Direction · Auto"
     } else {
@@ -2291,7 +2354,7 @@ fn subtitle_options(f: &mut Frame, v: View<'_>, x: i32, y: i32, width: i32) {
             Menu::SubtitleFont,
         ),
     ] {
-        let button = Rect::new(left, y + pixels(offset), width - pixels(20), pixels(29));
+        let button = Rect::new(left, y + pixels(offset), content_width, pixels(29));
         f.labeled_button(
             button,
             &shorten(
@@ -2309,6 +2372,32 @@ fn subtitle_options(f: &mut Frame, v: View<'_>, x: i32, y: i32, width: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pending_open_replaces_the_empty_screen_with_an_animated_loading_bar() {
+        let media = Media::default();
+        let mut v = video(&media);
+        let idle = draw(v);
+        assert!(idle.osd().contains("No media open"));
+        for action in [Action::OpenFiles, Action::OpenStream] {
+            assert!(idle.hits.iter().any(|(_, target)| *target == action));
+        }
+
+        v.opening = Some(Duration::ZERO);
+        let loading = draw(v);
+        assert!(loading.osd().contains("Loading media…"));
+        for label in ["No media open", "Open Files", "Open Streams", "Open IPTV"] {
+            assert!(!loading.osd().contains(label));
+        }
+        assert!(
+            !loading
+                .hits
+                .iter()
+                .any(|(_, target)| matches!(target, Action::OpenFiles | Action::OpenStream))
+        );
+        v.opening = Some(Duration::from_millis(400));
+        assert_ne!(loading.osd(), draw(v).osd());
+    }
 
     #[test]
     fn saved_position_is_clickable_even_with_playback_controls_hidden() {
@@ -2483,6 +2572,7 @@ mod tests {
             backing_scale: 1.0,
             mouse: (0, 0),
             media,
+            opening: None,
             photo_position: None,
             live_available: false,
             live_playing: false,
@@ -2527,6 +2617,82 @@ mod tests {
             seekable: true,
             quality: "max",
             toast: "",
+        }
+    }
+
+    #[test]
+    fn audio_and_subtitle_choices_line_up_with_their_controls_and_section_headings() {
+        use crate::state::Track;
+
+        let media = Media {
+            kind: Kind::Video,
+            tracks: vec![
+                Track {
+                    kind: "audio".into(),
+                    id: 2,
+                    title: "English audio".into(),
+                    selected: true,
+                    cover: false,
+                },
+                Track {
+                    kind: "sub".into(),
+                    id: 3,
+                    title: "English subtitles".into(),
+                    selected: true,
+                    cover: false,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut v = video(&media);
+        for (menu, kind, title, track, label) in [
+            (
+                Menu::Audio,
+                DelayTrack::Audio,
+                "Available audio tracks",
+                Action::Audio(2),
+                "English audio",
+            ),
+            (
+                Menu::Subtitles,
+                DelayTrack::Subtitle,
+                "Available subtitles",
+                Action::Subtitles(3),
+                "English subtitles",
+            ),
+        ] {
+            v.menu = Some(menu);
+            let frame = draw(v);
+            let hit = |action| {
+                frame
+                    .hits
+                    .iter()
+                    .find(|(_, target)| *target == action)
+                    .unwrap()
+                    .0
+            };
+            let panel = hit(Action::Scroll(0));
+            let minus = hit(Action::Delay(kind, Some(Step::Decrease)));
+            let choice = hit(track);
+            assert_eq!(choice.x, panel.x + CONTROL_INSET);
+            assert_eq!(choice.x + 1, minus.x);
+            let lines: Vec<_> = frame.osd().lines().collect();
+            let heading = lines.iter().position(|line| line.ends_with(title)).unwrap();
+            let option = lines.iter().position(|line| line.ends_with(label)).unwrap();
+            assert!(heading < option);
+            assert!(lines[heading].contains(&format!("\\pos({},", choice.x)));
+            assert!(lines[option].contains(&format!("\\pos({},", choice.x + pixels(8))));
+            if menu == Menu::Subtitles {
+                for action in [
+                    Action::Subtitles(0),
+                    Action::OpenSubtitles,
+                    Action::Menu(Menu::SubtitleEncoding),
+                    Action::Menu(Menu::SubtitleFont),
+                ] {
+                    let other = hit(action);
+                    assert_eq!((other.x, other.w), (choice.x, choice.w));
+                }
+            }
         }
     }
 

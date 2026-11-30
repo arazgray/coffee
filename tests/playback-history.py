@@ -7,6 +7,7 @@ Run under KDE Wayland or xvfb-run, with FFmpeg on PATH.
 """
 
 from contextlib import contextmanager
+import errno
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -163,7 +164,7 @@ def main(executable, probe):
         vod, live = host + "/video.m3u8", host + "/live.m3u8"
 
         @contextmanager
-        def player(*paths):
+        def player(*paths, wait_for_media=True):
             ipc.unlink(missing_ok=True)
             overlay.unlink(missing_ok=True)
             with (root / "coffee.log").open("w+") as log:
@@ -177,7 +178,8 @@ def main(executable, probe):
                         with peer.makefile("rwb") as pipe:
                             app = Player(pipe, overlay)
                             try:
-                                wait(lambda: app.ass() and (not paths or app.get("time-pos") is not None),
+                                wait(lambda: app.ass() and (
+                                    not wait_for_media or not paths or app.get("time-pos") is not None),
                                      "Coffee did not render the fixture")
                             except AssertionError:
                                 state = {key: app.get(key) for key in ("path", "osd-dimensions", "playlist")}
@@ -251,6 +253,37 @@ def main(executable, probe):
             assert live not in positions(), "A live stream was given a bookmark"
             assert json.loads(saved.read_text())["streams"][:2] == [live, vod]
             print("Verified recent URL recall, local/HTTP/HLS resume across restarts, live stream history, and cleanup at EOF.")
+
+            # Hold back a local file until the initial window has drawn.
+            slow = root / "slow.mp4"
+            os.mkfifo(slow)
+
+            def open_writer():
+                try:
+                    return os.open(slow, os.O_WRONLY | os.O_NONBLOCK)
+                except OSError as error:
+                    if error.errno != errno.ENXIO:
+                        raise
+                    return None
+
+            with player(slow, wait_for_media=False) as app:
+                loading = "Loading media…"
+                assert app.label(loading), "Opening a local file showed the empty screen first"
+                first_frame = app.ass()
+                assert not any(app.label(label) for label in ("Open Files", "Open Streams", "No media open"))
+                wait(lambda: app.ass() != first_frame, "The loading bar did not animate")
+                writer = wait(open_writer, "Coffee did not try to open the local file")
+                os.set_blocking(writer, True)
+                with os.fdopen(writer, "wb") as pipe:
+                    pipe.write(a.read_bytes())
+                wait(lambda: app.get("time-pos") is not None and not app.label(loading),
+                     "The loading bar stayed up after playback started")
+
+            with player(root / "missing.mp4", wait_for_media=False) as app:
+                wait(lambda: app.label("Open Files") and app.label("Open Streams")
+                     and not app.label("Loading media…") and "Couldn’t play this item" in app.ass(),
+                     "A failed open did not return to the empty player")
+            print("Verified animated loading on direct file open, fallback after an error, and the idle launcher.")
         finally:
             server.shutdown()
             server.server_close()

@@ -20,15 +20,15 @@
 
 ## Download
 
-**Coffee 1.11** · [Latest release](https://github.com/arazgray/coffee/releases/latest) · [SHA-256 checksums](https://github.com/arazgray/coffee/releases/download/v1.11/SHA256SUMS.txt)
+**Coffee 1.12** · [Latest release](https://github.com/arazgray/coffee/releases/latest) · [SHA-256 checksums](https://github.com/arazgray/coffee/releases/download/v1.12/SHA256SUMS.txt)
 
 | OS | Architecture |
 | --- | --- |
-| Linux — Ubuntu, Kubuntu, Debian (`.deb`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.11/coffee-1.11.0-amd64.deb) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.11/coffee-1.11.0-arm64.deb) |
-| Linux — Fedora (`.rpm`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.11/coffee-media-player-1.11.0-1.x86_64.rpm) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.11/coffee-media-player-1.11.0-1.aarch64.rpm) |
-| Linux — Arch and other distributions (`.tar.gz`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.11/coffee-1.11.0-linux-x86_64.tar.gz) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.11/coffee-1.11.0-linux-aarch64.tar.gz) |
-| macOS (`.zip`) | [Apple Silicon (ARM64)](https://github.com/arazgray/coffee/releases/download/v1.11/coffee-1.11.0-macos-arm64.zip) · [Intel (x86-64)](https://github.com/arazgray/coffee/releases/download/v1.11/coffee-1.11.0-macos-x86_64.zip) |
-| Windows (`.zip`) | [x64](https://github.com/arazgray/coffee/releases/download/v1.11/coffee-1.11.0-windows-x86_64.zip) |
+| Linux — Ubuntu, Kubuntu, Debian (`.deb`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.12/coffee-1.12.0-amd64.deb) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.12/coffee-1.12.0-arm64.deb) |
+| Linux — Fedora (`.rpm`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.12/coffee-media-player-1.12.0-1.x86_64.rpm) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.12/coffee-media-player-1.12.0-1.aarch64.rpm) |
+| Linux — Arch and other distributions (`.tar.gz`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.12/coffee-1.12.0-linux-x86_64.tar.gz) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.12/coffee-1.12.0-linux-aarch64.tar.gz) |
+| macOS (`.zip`) | [Apple Silicon (ARM64)](https://github.com/arazgray/coffee/releases/download/v1.12/coffee-1.12.0-macos-arm64.zip) · [Intel (x86-64)](https://github.com/arazgray/coffee/releases/download/v1.12/coffee-1.12.0-macos-x86_64.zip) |
+| Windows (`.zip`) | [x64](https://github.com/arazgray/coffee/releases/download/v1.12/coffee-1.12.0-windows-x86_64.zip) |
 
 ## Install
 
@@ -46,6 +46,7 @@ To build from source, install Rust and run `cargo test --locked` and `cargo buil
 ## Playback
 
 - Music and video share one playback window. Open or drop more songs and videos to add them to the playlist and start the first new item. **Open → Add files to queue** appends without interrupting active playback.
+- Opening a video or song shows an animated **Loading media…** bar until playback starts. Launching Coffee without a file still shows the usual open buttons.
 - When you reopen a local video, song, or seekable on-demand stream, **Resume from …** lets you jump to where you left off. Coffee does not seek automatically and clears the bookmark when playback finishes. History stays on this device.
 - Opening or dropping a photo creates a separate viewer without interrupting music or video.
 - **Repeat One**, just before the volume button, loops the current video or song without advancing the queue. Click it again to turn it off.

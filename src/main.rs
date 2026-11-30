@@ -235,6 +235,11 @@ struct QueueSnapshot {
     current: Option<i64>,
 }
 
+struct Opening {
+    id: i64,
+    since: Instant,
+}
+
 impl QueueSnapshot {
     fn read(mpv: &Engine) -> Self {
         let mut snapshot = Self::default();
@@ -358,6 +363,7 @@ struct App {
     recent: PathBuf,
     fade: Option<Crossfade>,
     active_file: Option<i64>,
+    opening: Option<Opening>,
     photo_switch: Option<(i64, usize)>,
     zoom: PhotoZoom,
     slideshow: Option<Slideshow>,
@@ -597,6 +603,16 @@ impl App {
             Ok(())
         })();
         self.queue_snapshot = QueueSnapshot::read(&self.mpv);
+        // The window can become visible before libmpv emits Start or
+        // populates its path. Treat an explicit open as pending right away.
+        if result.is_ok()
+            && let Some(id) = start.and_then(|index| self.queue_snapshot.ids.get(index).copied())
+        {
+            self.opening = Some(Opening {
+                id,
+                since: Instant::now(),
+            });
+        }
         result
     }
 
@@ -1670,11 +1686,25 @@ impl App {
             Action::Clear => {
                 self.stop_slideshow();
                 self.photo_switch = None;
+                self.opening = None;
                 let _ = self.mpv.command(&["playlist-clear"]);
                 self.mpv.command(&["stop"])
             }
             Action::Jump(index) => self.play_index(index),
-            Action::Remove(index) => self.mpv.command(&["playlist-remove", &index.to_string()]),
+            Action::Remove(index) => {
+                let id = self.mpv.get(&format!("playlist/{index}/id")).as_i64();
+                self.mpv
+                    .command(&["playlist-remove", &index.to_string()])
+                    .map(|()| {
+                        if self
+                            .opening
+                            .as_ref()
+                            .is_some_and(|opening| Some(opening.id) == id)
+                        {
+                            self.opening = None;
+                        }
+                    })
+            }
             Action::Scroll(delta) => {
                 self.scroll = self.scroll.saturating_add_signed(delta as isize);
                 return;
@@ -1882,6 +1912,15 @@ impl App {
             Event::Shutdown => return false,
             Event::Start(id) => {
                 self.active_file = Some(id);
+                if self.opening.is_none()
+                    && self.playback.is_some()
+                    && self.media.kind == Kind::Empty
+                {
+                    self.opening = Some(Opening {
+                        id,
+                        since: Instant::now(),
+                    });
+                }
                 self.watch = None;
                 self.reverse_hwdec = None;
                 self.seek_preview.source(&self.mpv, None);
@@ -1948,6 +1987,13 @@ impl App {
             }
             Event::Unloading(sample) => self.save_history(sample),
             Event::End { id, eof, error } => {
+                if self
+                    .opening
+                    .as_ref()
+                    .is_some_and(|opening| opening.id == id)
+                {
+                    self.opening = None;
+                }
                 if self.active_file == Some(id)
                     && let Some(watch) = self.watch.take()
                     && eof
@@ -1974,6 +2020,13 @@ impl App {
                 // the next frame is enough if playback actually went idle.
             }
             Event::FrameReady => {
+                if self
+                    .opening
+                    .as_ref()
+                    .is_some_and(|opening| Some(opening.id) == self.active_file)
+                {
+                    self.opening = None;
+                }
                 if let (Some(fade), Some(id)) = (&mut self.fade, self.active_file) {
                     fade.ready(id, Instant::now());
                 }
@@ -2169,6 +2222,7 @@ impl App {
             self.sample_playback(now);
             let show_controls = self.menu.is_some()
                 || self.stream.is_some()
+                || self.opening.is_some()
                 || if let Some(slideshow) = &self.slideshow {
                     self.photo_drag.is_some()
                         || slideshow.controls_until.is_some_and(|until| now < until)
@@ -2190,6 +2244,7 @@ impl App {
                 && controls_opacity > 0
                 && self.menu.is_none()
                 && self.stream.is_none()
+                && self.opening.is_none()
                 && self.media.kind == Kind::Video
                 && self.timing.seekable
                 && self.timing.duration > 0.0)
@@ -2217,6 +2272,7 @@ impl App {
                 backing_scale,
                 mouse: self.timing.mouse.unwrap_or((-100, -100)),
                 media: &self.media,
+                opening: self.opening.as_ref().map(|opening| opening.since.elapsed()),
                 photo_position: self
                     .photos
                     .as_ref()
@@ -2527,6 +2583,7 @@ fn entry(
         recent,
         fade: None,
         active_file: None,
+        opening: None,
         photo_switch: None,
         zoom: PhotoZoom::Fit,
         slideshow: None,
