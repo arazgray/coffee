@@ -26,8 +26,8 @@ use history::{History, Watch};
 use launch::{Mode as OpenMode, Request as OpenRequest};
 use photos::{PanBounds, PhotoFolder};
 use state::{
-    DelayTrack, Hdr, Kind, Media, PhotoZoom, RenderMode, Step, SyncDelay, display_name, image_path,
-    is_stream,
+    Chapter, DelayTrack, Hdr, Kind, Media, PhotoZoom, RenderMode, Step, SyncDelay, display_name,
+    image_path, is_stream,
 };
 #[cfg(target_os = "linux")]
 use std::process::Command;
@@ -40,7 +40,7 @@ use std::{
 };
 use ui::{Action, Frame, Menu, View};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Picker {
     Files,
     Add,
@@ -48,6 +48,7 @@ enum Picker {
     Subtitles,
     Save,
     Load,
+    Locate,
 }
 
 enum Input {
@@ -57,7 +58,7 @@ enum Input {
     MacKey(String, bool),
     #[cfg(target_os = "macos")]
     Quit,
-    Picked(Picker, Option<String>),
+    Picked(Picker, Result<Vec<String>, String>),
     FontsLoaded(fonts::Catalog),
 }
 
@@ -70,6 +71,7 @@ struct Timings {
     maximized: bool,
     border: bool,
     buffering: bool,
+    eof: bool,
     duration: f64,
     position: f64,
     buffered: f64,
@@ -109,6 +111,7 @@ impl Timings {
             maximized: mpv.get("window-maximized").as_bool().unwrap_or(false),
             border: mpv.get("border").as_bool().unwrap_or(false),
             buffering: mpv.get("paused-for-cache").as_bool().unwrap_or(false),
+            eof: mpv.get("eof-reached").as_bool() == Some(true),
             duration,
             position: mpv.get("time-pos").as_f64().unwrap_or_default(),
             buffered: mpv
@@ -240,6 +243,34 @@ struct Opening {
     since: Instant,
 }
 
+#[derive(Clone, Copy)]
+struct Restore {
+    id: i64,
+    position: Option<f64>,
+    paused: bool,
+    start_over: bool,
+}
+
+struct PlaybackFailure {
+    id: i64,
+    source: String,
+    message: String,
+    missing: bool,
+    restore: Option<f64>,
+}
+
+struct Relink {
+    source: String,
+    queue_id: Option<i64>,
+    resume: bool,
+}
+
+struct StreamProgress {
+    id: i64,
+    position: f64,
+    duration: f64,
+}
+
 impl QueueSnapshot {
     fn read(mpv: &Engine) -> Self {
         let mut snapshot = Self::default();
@@ -258,6 +289,10 @@ impl QueueSnapshot {
 
     fn appended_start(&self, new: &Self) -> Option<usize> {
         (new.ids.len() > self.ids.len() && new.ids.starts_with(&self.ids)).then_some(self.ids.len())
+    }
+
+    fn index(&self, id: i64) -> Option<usize> {
+        self.ids.iter().position(|&item| item == id)
     }
 }
 
@@ -364,6 +399,18 @@ struct App {
     fade: Option<Crossfade>,
     active_file: Option<i64>,
     opening: Option<Opening>,
+    cancelled_open: Option<i64>,
+    restore: Option<Restore>,
+    failure: Option<PlaybackFailure>,
+    relink: Option<Relink>,
+    active_source: Option<(i64, String)>,
+    stream_progress: Option<StreamProgress>,
+    reported_stream_end: Option<i64>,
+    chapters: Vec<Chapter>,
+    history_detail: Option<String>,
+    focus: Option<Action>,
+    keyboard_mode: bool,
+    focus_after_scroll: Option<bool>,
     photo_switch: Option<(i64, usize)>,
     zoom: PhotoZoom,
     slideshow: Option<Slideshow>,
@@ -441,10 +488,13 @@ impl App {
     }
 
     fn save_history(&mut self, sample: Option<PlaybackPosition>) {
-        if let (Some(sample), Some(watch)) = (sample, &mut self.watch) {
-            if sample.finished {
+        if let (Some(sample), Some(watch)) = (sample, &self.watch)
+            && !watch.awaiting_choice()
+        {
+            if sample.finished
+                && !(is_stream(&self.media.path) && sample.seconds + 2.0 < sample.duration)
+            {
                 self.history.finish(watch);
-                watch.dismiss();
             } else {
                 self.history
                     .checkpoint(watch, sample.seconds, sample.duration);
@@ -459,18 +509,214 @@ impl App {
         self.watch
             .as_ref()
             .filter(|_| self.timing.resume_supported)?
-            .offer(self.timing.position, self.timing.duration)
+            .offer(self.timing.duration)
     }
 
     fn resume_playback(&mut self, seconds: f64) -> Result<(), String> {
         if self.resume_offer() == Some(seconds) {
             self.playback_health.interrupt();
-            self.mpv
-                .command(&["seek", &seconds.to_string(), "absolute+exact"])?;
+            self.seek_exact(seconds)?;
             if let Some(watch) = &mut self.watch {
-                watch.dismiss();
+                watch.choose(Some(seconds));
             }
             self.mpv.set("pause", "no")?;
+        }
+        Ok(())
+    }
+
+    fn seek_exact(&self, seconds: f64) -> Result<(), String> {
+        self.mpv
+            .command(&["seek", &seconds.to_string(), "absolute+exact"])
+    }
+
+    fn start_over(&mut self) -> Result<(), String> {
+        if self.resume_offer().is_none() {
+            return Ok(());
+        }
+        self.seek_exact(0.0)?;
+        if let Some(watch) = &mut self.watch {
+            self.history.start_over(watch);
+            watch.choose(Some(0.0));
+        }
+        self.save_history(None);
+        self.mpv.set("pause", "no")
+    }
+
+    fn begin_locate(&mut self, source: String, queue_id: Option<i64>, resume: bool) {
+        if !self.picker && !is_stream(&source) {
+            self.relink = Some(Relink {
+                source,
+                queue_id,
+                resume,
+            });
+            self.choose(Picker::Locate);
+        }
+    }
+
+    fn open_bookmark(&mut self, source: String, resume: bool) -> Result<(), String> {
+        let Some(mark) = self
+            .history
+            .bookmarks()
+            .iter()
+            .find(|mark| mark.source == source)
+        else {
+            return Err("That item is no longer in playback history.".into());
+        };
+        let position = resume.then_some(mark.seconds);
+        if !is_stream(&source) && !Path::new(&source).is_file() {
+            self.begin_locate(source, None, resume);
+            return Ok(());
+        }
+        self.queue_playback(OpenRequest {
+            files: vec![source],
+            mode: OpenMode::Play,
+        })?;
+        self.restore = self.opening.as_ref().map(|opening| Restore {
+            id: opening.id,
+            position,
+            paused: false,
+            start_over: !resume,
+        });
+        Ok(())
+    }
+
+    fn reload_index(
+        &mut self,
+        index: usize,
+        position: Option<f64>,
+        paused: bool,
+    ) -> Result<(), String> {
+        self.play_index(index)?;
+        self.restore = self.opening.as_ref().map(|opening| Restore {
+            id: opening.id,
+            position,
+            paused,
+            start_over: false,
+        });
+        Ok(())
+    }
+
+    fn retry_failed(&mut self) -> Result<(), String> {
+        let Some(failed) = self.failure.as_ref() else {
+            return Ok(());
+        };
+        let queue = QueueSnapshot::read(&self.mpv);
+        if let Some(index) = queue.index(failed.id) {
+            return self.reload_index(index, failed.restore, false);
+        }
+        let source = failed.source.clone();
+        let position = failed.restore;
+        if source.is_empty() {
+            return Err("Open the media again from the Open menu.".into());
+        }
+        self.queue_playback(OpenRequest {
+            files: vec![source],
+            mode: OpenMode::Play,
+        })?;
+        self.restore = self.opening.as_ref().map(|opening| Restore {
+            id: opening.id,
+            position,
+            paused: false,
+            start_over: false,
+        });
+        Ok(())
+    }
+
+    fn report_failure(
+        &mut self,
+        id: i64,
+        source: String,
+        error: String,
+        interrupted: bool,
+        position: Option<f64>,
+    ) {
+        let missing = !source.is_empty() && !is_stream(&source) && !Path::new(&source).exists();
+        let message = if missing {
+            "The file may have moved or the drive is disconnected.".into()
+        } else if is_stream(&source) && !interrupted {
+            format!("Check your connection and the stream URL. ({error})")
+        } else if Path::new(&source)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("heic") || ext.eq_ignore_ascii_case("heif"))
+        {
+            format!("Check that libheif and its HEVC decoder are installed. ({error})")
+        } else {
+            error
+        };
+        self.menu = None;
+        self.focus = None;
+        self.failure = Some(PlaybackFailure {
+            id,
+            source,
+            message,
+            missing,
+            restore: position,
+        });
+    }
+
+    fn skip_failed(&mut self) -> Result<(), String> {
+        let Some(failed) = self.failure.take() else {
+            return Ok(());
+        };
+        let queue = QueueSnapshot::read(&self.mpv);
+        let Some(index) = queue.index(failed.id) else {
+            return Ok(());
+        };
+        let next = queue.ids.get(index + 1).copied();
+        self.mpv.command(&["playlist-remove", &index.to_string()])?;
+        self.queue_snapshot = QueueSnapshot::read(&self.mpv);
+        if self.queue_snapshot.current.is_none()
+            && let Some(index) = next.and_then(|id| self.queue_snapshot.index(id))
+        {
+            self.play_index(index)?;
+        }
+        Ok(())
+    }
+
+    fn cancel_open(&mut self) -> Result<(), String> {
+        if let Some(opening) = self.opening.take() {
+            self.restore = None;
+            self.cancelled_open = Some(opening.id);
+            self.mpv.command_async(&["stop", "keep-playlist"])?;
+        }
+        Ok(())
+    }
+
+    fn finish_relink(&mut self, request: Relink, replacement: String) -> Result<(), String> {
+        if !Path::new(&replacement).is_file() {
+            return Err("The replacement file isn’t available.".into());
+        }
+        if self.playback.is_some() && image_path(&replacement) {
+            return Err("Select a video or audio file to replace this item.".into());
+        }
+        let moved = self.history.relocate(&request.source, &replacement);
+        self.save_history(None);
+        if let Some(index) = request
+            .queue_id
+            .and_then(|id| QueueSnapshot::read(&self.mpv).index(id))
+        {
+            let before = QueueSnapshot::read(&self.mpv);
+            self.mpv.command(&["loadfile", &replacement, "append"])?;
+            self.mpv.command(&[
+                "playlist-move",
+                &before.ids.len().to_string(),
+                &index.to_string(),
+            ])?;
+            self.play_index(index)?;
+            if let Some(old) = request
+                .queue_id
+                .and_then(|id| QueueSnapshot::read(&self.mpv).index(id))
+            {
+                self.mpv.command(&["playlist-remove", &old.to_string()])?;
+            }
+            self.queue_snapshot = QueueSnapshot::read(&self.mpv);
+        } else if let Some(moved) = moved {
+            self.open_bookmark(moved, request.resume)?;
+        } else {
+            self.queue_playback(OpenRequest {
+                files: vec![replacement],
+                mode: OpenMode::Play,
+            })?;
         }
         Ok(())
     }
@@ -593,6 +839,9 @@ impl App {
             }
             if let Some(start) = start {
                 self.menu = None;
+                self.focus = None;
+                self.restore = None;
+                self.failure = None;
                 // A replace already starts the first item.
                 if self.mpv.get("playlist-pos").as_u64() != Some(start as u64) {
                     self.mpv
@@ -740,6 +989,8 @@ impl App {
 
     fn panel(&mut self, menu: Menu) {
         self.menu = (self.menu != Some(menu)).then_some(menu);
+        self.focus = None;
+        self.focus_after_scroll = None;
         self.scroll = 0;
         if self.menu == Some(Menu::Playlist) {
             self.scroll = self.media.index.unwrap_or(0).saturating_sub(3);
@@ -757,6 +1008,70 @@ impl App {
                 });
             }
         }
+    }
+
+    fn focus_step(&mut self, backward: bool, tab: bool) {
+        self.keyboard_mode = true;
+        self.hovered = Instant::now();
+        let Some(frame) = &self.frame else { return };
+        let targets = frame.focus_targets(tab);
+        if targets.is_empty() {
+            self.focus = None;
+            return;
+        }
+        let current = self
+            .focus
+            .as_ref()
+            .and_then(|focus| targets.iter().position(|target| target == focus));
+        let at_edge = current.is_some_and(|index| {
+            if backward {
+                index == 0
+            } else {
+                index + 1 == targets.len()
+            }
+        });
+        if !tab
+            && at_edge
+            && let Some((scroll, max)) = frame.menu_scroll
+        {
+            let next = if backward {
+                scroll.saturating_sub(1)
+            } else {
+                (scroll + 1).min(max)
+            };
+            if scroll != next {
+                self.scroll = next;
+                self.focus_after_scroll = Some(!backward);
+                return;
+            }
+        }
+        let next = match current {
+            Some(index) if backward => (index + targets.len() - 1) % targets.len(),
+            Some(index) => (index + 1) % targets.len(),
+            None if backward => targets.len() - 1,
+            None => 0,
+        };
+        self.focus = Some(targets[next].clone());
+    }
+
+    fn activate_focus(&mut self) -> bool {
+        if !self.keyboard_mode && self.menu.is_none() {
+            return false;
+        }
+        if self.focus.is_none() && self.menu.is_some() {
+            self.focus_step(false, false);
+        }
+        let Some(action) = self.focus.clone() else {
+            return self.menu.is_some();
+        };
+        if self
+            .frame
+            .as_ref()
+            .is_some_and(|frame| frame.focus_targets(true).contains(&action))
+        {
+            self.action(action);
+        }
+        true
     }
 
     fn sync_font_input(&mut self) {
@@ -946,6 +1261,24 @@ impl App {
                 Err(error)
             }
         }
+    }
+
+    fn prepare_in_cache(&mut self) -> Result<(), String> {
+        if self
+            .prepare_job
+            .as_ref()
+            .is_some_and(|job| matches!(job.status(), prepare::Status::Running(..)))
+        {
+            return Ok(());
+        }
+        let target = self
+            .prepare_target
+            .clone()
+            .ok_or("Open a local video first.")?
+            .in_cache()?;
+        self.prepare_job = None;
+        self.prepare_target = Some(target);
+        self.start_preparation()
     }
 
     fn play_prepared(&mut self) -> Result<(), String> {
@@ -1206,15 +1539,15 @@ impl App {
 
     fn play_index(&mut self, index: usize) -> Result<(), String> {
         let photo = self
-            .media
-            .playlist
-            .get(index)
+            .mpv
+            .get(&format!("playlist/{index}/filename"))
+            .as_str()
             .is_some_and(|path| image_path(path));
+        let id = self.mpv.get(&format!("playlist/{index}/id")).as_i64();
+        self.restore = None;
+        self.failure = None;
         let pending = if photo && self.media.kind == Kind::Image {
-            self.mpv
-                .get(&format!("playlist/{index}/id"))
-                .as_i64()
-                .map(|id| (id, index))
+            id.map(|id| (id, index))
         } else {
             None
         };
@@ -1231,6 +1564,12 @@ impl App {
                 .command(&["playlist-play-index", &index.to_string()])?;
             if self.timing.paused {
                 self.mpv.set("pause", "no")?;
+            }
+            if !photo {
+                self.opening = id.map(|id| Opening {
+                    id,
+                    since: Instant::now(),
+                });
             }
         }
         self.photo_switch = pending;
@@ -1265,55 +1604,15 @@ impl App {
         }
         self.picker = true;
         let tx = self.tx.clone();
-        let recent = self.recent.clone();
+        let recent = self
+            .relink
+            .as_ref()
+            .filter(|_| picker == Picker::Locate)
+            .and_then(|request| Path::new(&request.source).parent())
+            .filter(|path| path.is_dir())
+            .map(Path::to_owned)
+            .unwrap_or_else(|| self.recent.clone());
         thread::spawn(move || {
-            #[cfg(target_os = "linux")]
-            let response = {
-                let mut dialog = dialog();
-                match picker {
-                    Picker::Files | Picker::Add => {
-                        dialog
-                            .args(["--multiple", "--separate-output", "--getopenfilename"])
-                            .arg(&recent)
-                            .arg(format!(
-                                "{}|Media files\n*|All files",
-                                platform::media_filter()
-                            ));
-                    }
-                    Picker::Subtitles => {
-                        dialog
-                            .arg("--getopenfilename")
-                            .arg(&recent)
-                            .arg("*.srt *.vtt *.ass *.ssa *.sub|Subtitle files");
-                    }
-                    Picker::SlideshowMusic => {
-                        dialog.arg("--getopenfilename").arg(&recent).arg(format!(
-                            "{}|Audio files\n*|All files",
-                            platform::audio_filter()
-                        ));
-                    }
-                    Picker::Save => {
-                        dialog
-                            .arg("--getsavefilename")
-                            .arg(recent.join("Playlist.coffee.json"))
-                            .arg("*.coffee.json|Coffee playlists");
-                    }
-                    Picker::Load => {
-                        dialog
-                            .arg("--getopenfilename")
-                            .arg(&recent)
-                            .arg("*.coffee.json *.kahve.json *.json *.m3u *.m3u8|Playlists");
-                    }
-                }
-                dialog
-                    .output()
-                    .ok()
-                    .filter(|r| r.status.success())
-                    .and_then(|r| String::from_utf8(r.stdout).ok())
-                    .map(|s| s.trim_end_matches(['\n', '\r']).to_owned())
-                    .filter(|s| !s.is_empty())
-            };
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
             let response = platform::pick(picker, &recent);
             let _ = tx.send(Input::Picked(picker, response));
         });
@@ -1344,14 +1643,26 @@ impl App {
             Input::Picked(picker, value) => {
                 self.picker = false;
                 self.hovered = Instant::now();
-                let Some(value) = value else { return };
-                if let Some(parent) = Path::new(value.lines().next().unwrap_or_default()).parent() {
+                let relink = if picker == Picker::Locate {
+                    self.relink.take()
+                } else {
+                    None
+                };
+                let values = match value {
+                    Ok(values) => values,
+                    Err(error) => {
+                        self.note(error);
+                        return;
+                    }
+                };
+                let Some(value) = values.first() else { return };
+                if let Some(parent) = Path::new(value).parent() {
                     self.recent = parent.to_path_buf();
                 }
                 match picker {
                     Picker::Files | Picker::Add => {
                         self.open_files(
-                            value.lines().map(str::to_owned),
+                            values,
                             if matches!(picker, Picker::Add) {
                                 OpenMode::Add
                             } else {
@@ -1359,8 +1670,15 @@ impl App {
                             },
                         );
                     }
+                    Picker::Locate => {
+                        if let Some(request) = relink
+                            && let Err(error) = self.finish_relink(request, value.clone())
+                        {
+                            self.note(error);
+                        }
+                    }
                     Picker::Subtitles => {
-                        if let Err(e) = self.mpv.command(&["sub-add", &value, "select"]) {
+                        if let Err(e) = self.mpv.command(&["sub-add", value, "select"]) {
                             self.note(e);
                         } else if let Some(id) = self.mpv.get("current-tracks/sub/id").as_i64()
                             && let Err(error) = self.subtitles.select(&self.mpv, id)
@@ -1370,7 +1688,7 @@ impl App {
                     }
                     Picker::SlideshowMusic => {
                         if let Some(path) =
-                            library::normalize(&value).filter(|path| Path::new(path).is_file())
+                            library::normalize(value).filter(|path| Path::new(path).is_file())
                         {
                             self.slideshow_music = Some(path);
                         }
@@ -1380,13 +1698,13 @@ impl App {
                             files: self.media.playlist.clone(),
                             current: self.media.index.unwrap_or(0),
                         };
-                        match library::save(Path::new(&value), &playlist) {
+                        match library::save(Path::new(value), &playlist) {
                             Ok(path) => self
                                 .note(format!("Saved {}", display_name(&path.to_string_lossy()))),
                             Err(e) => self.note(e),
                         }
                     }
-                    Picker::Load => match library::load(Path::new(&value)) {
+                    Picker::Load => match library::load(Path::new(value)) {
                         Ok(playlist) => {
                             self.open_files(playlist.files, OpenMode::Replace(playlist.current))
                         }
@@ -1405,6 +1723,14 @@ impl App {
                 return;
             }
             Action::Escape => {
+                self.focus = None;
+                self.keyboard_mode = false;
+                if self.opening.is_some() && self.menu.is_none() && self.stream.is_none() {
+                    if let Err(error) = self.cancel_open() {
+                        self.note(error);
+                    }
+                    return;
+                }
                 if self.slideshow.is_some() {
                     self.stop_slideshow();
                     return;
@@ -1417,6 +1743,10 @@ impl App {
                 if matches!(self.menu, Some(Menu::Decoder | Menu::Rendering)) {
                     self.menu = Some(Menu::Playback);
                     self.scroll = 0;
+                    return;
+                }
+                if self.menu == Some(Menu::HistoryItem) {
+                    self.panel(Menu::Continue);
                     return;
                 }
                 if self.menu.take().is_some() {
@@ -1435,7 +1765,11 @@ impl App {
                 {
                     return;
                 }
-                self.mpv.command(&["cycle", "pause"])
+                if let Some(seconds) = self.resume_offer() {
+                    self.resume_playback(seconds)
+                } else {
+                    self.mpv.command(&["cycle", "pause"])
+                }
             }
             Action::DragWindow | Action::ClickBar => {
                 self.menu = None;
@@ -1482,6 +1816,43 @@ impl App {
                 self.recall_stream(index);
                 Ok(())
             }
+            Action::CancelOpen => self.cancel_open(),
+            Action::DismissFailure => {
+                self.failure = None;
+                Ok(())
+            }
+            Action::RetryFailure => self.retry_failed(),
+            Action::SkipFailure => self.skip_failed(),
+            Action::LocateFailure => {
+                if let Some(failed) = &self.failure {
+                    self.begin_locate(failed.source.clone(), Some(failed.id), true);
+                }
+                Ok(())
+            }
+            Action::ResumeSaved(source) => self.open_bookmark(source, true),
+            Action::RestartSaved(source) => self.open_bookmark(source, false),
+            Action::HistoryDetails(source) => {
+                self.history_detail = Some(source);
+                self.panel(Menu::HistoryItem);
+                Ok(())
+            }
+            Action::RemoveSaved(source) => {
+                // Do not recreate the bookmark while this same item is still open.
+                if self.media.path == source
+                    || fs::canonicalize(&self.media.path)
+                        .is_ok_and(|path| path == Path::new(&source))
+                {
+                    self.watch = None;
+                }
+                self.history.remove(&source);
+                self.save_history(None);
+                self.panel(Menu::Continue);
+                Ok(())
+            }
+            Action::LocateSaved(source) => {
+                self.begin_locate(source, None, true);
+                Ok(())
+            }
             Action::ScrollStream(offset) => {
                 if let Some(input) = &mut self.stream {
                     input.history_offset = offset;
@@ -1489,17 +1860,31 @@ impl App {
                 Ok(())
             }
             Action::Resume(seconds) => self.resume_playback(seconds),
-            Action::DismissResume => {
-                if let Some(watch) = &mut self.watch {
-                    watch.dismiss();
-                }
-                Ok(())
+            Action::StartOver => self.start_over(),
+            Action::Chapter(seconds) => {
+                self.menu = None;
+                self.focus = None;
+                self.playback_health.interrupt();
+                let choosing_resume = self.resume_offer().is_some();
+                self.seek_exact(seconds).and_then(|()| {
+                    if let Some(watch) = &mut self.watch {
+                        watch.choose(Some(seconds));
+                    }
+                    if self.timing.paused && choosing_resume {
+                        let _ = self.mpv.set("pause", "no");
+                    }
+                    Ok(())
+                })
             }
             Action::Play if self.media.kind == Kind::Video || self.media.kind == Kind::Music => {
                 if self.menu == Some(Menu::Context) {
                     self.menu = None;
                 }
-                self.mpv.command(&["cycle", "pause"])
+                if let Some(seconds) = self.resume_offer() {
+                    self.resume_playback(seconds)
+                } else {
+                    self.mpv.command(&["cycle", "pause"])
+                }
             }
             Action::Play => Ok(()),
             Action::Previous => {
@@ -1508,6 +1893,7 @@ impl App {
             }
             Action::LivePhoto => self.live_photo(),
             Action::StartPreparation => self.start_preparation(),
+            Action::PrepareInCache => self.prepare_in_cache(),
             Action::CancelPreparation => {
                 if let Some(job) = &self.prepare_job {
                     job.cancel();
@@ -1546,7 +1932,10 @@ impl App {
                     self.next(seconds.signum());
                     return;
                 }
-                if self.media.kind == Kind::Empty {
+                if self.media.kind == Kind::Empty
+                    || !self.timing.seekable
+                    || self.resume_offer().is_some()
+                {
                     return;
                 }
                 self.playback_health.interrupt();
@@ -1561,6 +1950,12 @@ impl App {
                 ])
             }
             Action::Seek(part) => {
+                if self.resume_offer().is_some() {
+                    return;
+                }
+                if let Some(watch) = &mut self.watch {
+                    watch.choose(None);
+                }
                 self.playback_health.interrupt();
                 self.mpv
                     .command(&["seek", &(part * 100.0).to_string(), "absolute-percent"])
@@ -1635,10 +2030,20 @@ impl App {
             Action::Speed(step) => self.step_playback_speed(step),
             Action::Delay(track, step) => self.adjust_delay(track, step),
             Action::Quality(bitrate) => {
-                self.quality = bitrate;
-                self.mpv.set("hls-bitrate", bitrate).and_then(|_| {
-                    if let Some(i) = self.media.index {
-                        self.mpv.command(&["playlist-play-index", &i.to_string()])
+                if self.quality == bitrate || !self.media.hls {
+                    return;
+                }
+                let position = self
+                    .resume_offer()
+                    .or_else(|| self.timing.resume_supported.then_some(self.timing.position));
+                let paused = self.timing.paused;
+                let result = self.mpv.set("hls-bitrate", bitrate);
+                result.and_then(|()| {
+                    self.quality = bitrate;
+                    self.menu = None;
+                    self.focus = None;
+                    if let Some(index) = self.media.index {
+                        self.reload_index(index, position, paused)
                     } else {
                         Ok(())
                     }
@@ -1687,6 +2092,8 @@ impl App {
                 self.stop_slideshow();
                 self.photo_switch = None;
                 self.opening = None;
+                self.failure = None;
+                self.restore = None;
                 let _ = self.mpv.command(&["playlist-clear"]);
                 self.mpv.command(&["stop"])
             }
@@ -1707,6 +2114,7 @@ impl App {
             }
             Action::Scroll(delta) => {
                 self.scroll = self.scroll.saturating_add_signed(delta as isize);
+                self.focus = None;
                 return;
             }
             Action::Link(url) => {
@@ -1731,6 +2139,9 @@ impl App {
     }
 
     fn click(&mut self, action: Action, point: (i32, i32)) {
+        self.keyboard_mode = false;
+        self.focus = None;
+        self.focus_after_scroll = None;
         let area = match action {
             Action::ClickStage if matches!(self.media.kind, Kind::Video | Kind::Image) => {
                 Some(ClickArea::Video)
@@ -1912,9 +2323,22 @@ impl App {
             Event::Shutdown => return false,
             Event::Start(id) => {
                 self.active_file = Some(id);
+                self.stream_progress = None;
+                self.reported_stream_end = None;
+                self.active_source = QueueSnapshot::read(&self.mpv)
+                    .index(id)
+                    .and_then(|index| {
+                        self.mpv
+                            .get(&format!("playlist/{index}/filename"))
+                            .as_str()
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| self.mpv.get("path").as_str().map(str::to_owned))
+                    .map(|source| (id, source));
+                self.chapters.clear();
                 if self.opening.is_none()
                     && self.playback.is_some()
-                    && self.media.kind == Kind::Empty
+                    && self.cancelled_open != Some(id)
                 {
                     self.opening = Some(Opening {
                         id,
@@ -1955,11 +2379,75 @@ impl App {
                 }
                 self.pending_click = None;
                 self.refresh_media();
+                if self.timing.resume_supported
+                    || matches!(self.media.kind, Kind::Video | Kind::Music)
+                {
+                    self.chapters = Chapter::read(&self.mpv);
+                }
+                if self
+                    .failure
+                    .as_ref()
+                    .is_some_and(|failure| Some(failure.id) == self.active_file)
+                {
+                    self.failure = None;
+                }
                 if self.playback.is_some()
                     && self.live.is_none()
                     && matches!(self.media.kind, Kind::Video | Kind::Music)
                 {
                     self.watch = self.history.watch(&self.media.path);
+                    if let Some(watch) = &mut self.watch {
+                        watch.title(&self.media.track);
+                    }
+                    let duration = self.mpv.get("duration").as_f64().unwrap_or_default();
+                    let seekable = self.mpv.fully_seekable() && duration > 0.0;
+                    let restoration = self
+                        .restore
+                        .take()
+                        .filter(|restore| Some(restore.id) == self.active_file);
+                    if let Some(restore) = restoration {
+                        let position = restore
+                            .position
+                            .filter(|&position| seekable && position < duration);
+                        let result = position.map_or(Ok(()), |position| self.seek_exact(position));
+                        match result {
+                            Ok(()) => {
+                                if let Some(watch) = &mut self.watch {
+                                    if restore.start_over
+                                        || (seekable
+                                            && restore.position.is_some()
+                                            && position.is_none())
+                                    {
+                                        self.history.start_over(watch);
+                                    } else if position.is_some() {
+                                        watch.choose(position);
+                                    }
+                                }
+                                let choose = self.watch.as_ref().is_some_and(|watch| {
+                                    seekable && watch.offer(duration).is_some()
+                                });
+                                let _ = self.mpv.set(
+                                    "pause",
+                                    if choose || restore.paused {
+                                        "yes"
+                                    } else {
+                                        "no"
+                                    },
+                                );
+                            }
+                            Err(error) => self
+                                .note(format!("Couldn’t restore the previous position: {error}")),
+                        }
+                    } else if let Some(watch) = &mut self.watch
+                        && seekable
+                    {
+                        if watch.offer(duration).is_some() {
+                            let _ = self.mpv.set("pause", "yes");
+                        } else if watch.awaiting_choice() {
+                            // The file at this path is now shorter than the bookmark.
+                            self.history.start_over(watch);
+                        }
+                    }
                     self.save_history(None);
                 }
                 self.preview_original();
@@ -1985,7 +2473,21 @@ impl App {
                 *metadata = Instant::now();
                 self.hovered = Instant::now();
             }
-            Event::Unloading(sample) => self.save_history(sample),
+            Event::Unloading(sample) => {
+                if let Some(sample) = &sample
+                    && let Some((id, source)) = &self.active_source
+                    && is_stream(source)
+                    && sample.seconds > 0.0
+                    && sample.duration > 0.0
+                {
+                    self.stream_progress = Some(StreamProgress {
+                        id: *id,
+                        position: sample.seconds,
+                        duration: sample.duration,
+                    });
+                }
+                self.save_history(sample);
+            }
             Event::End { id, eof, error } => {
                 if self
                     .opening
@@ -1994,19 +2496,41 @@ impl App {
                 {
                     self.opening = None;
                 }
-                if self.active_file == Some(id)
-                    && let Some(watch) = self.watch.take()
-                    && eof
-                {
-                    self.history.finish(&watch);
-                    self.save_history(None);
+                let source = self
+                    .active_source
+                    .as_ref()
+                    .filter(|(active, _)| *active == id)
+                    .map(|(_, source)| source.clone())
+                    .unwrap_or_default();
+                let progress = self
+                    .stream_progress
+                    .as_ref()
+                    .filter(|progress| progress.id == id);
+                let interrupted = eof
+                    && progress.is_some_and(|progress| progress.position + 2.0 < progress.duration);
+                let stream_position = progress.map(|progress| progress.position);
+                if self.active_file == Some(id) {
+                    if let Some(watch) = self.watch.take()
+                        && eof
+                        && !interrupted
+                        && !watch.awaiting_choice()
+                    {
+                        self.history.finish(&watch);
+                        self.save_history(None);
+                    }
+                }
+                if self.cancelled_open == Some(id) {
+                    self.cancelled_open = None;
+                    return true;
                 }
                 if (eof || error.is_some())
                     && self.live.as_ref().is_some_and(|live| live.clip_id == id)
                 {
                     self.finish_live(true);
                 }
-                if let Some(error) = error {
+                if let Some(error) = error.or_else(|| {
+                    interrupted.then(|| "Connection ended before the end of the video.".into())
+                }) {
                     if self.photo_switch.is_some_and(|(target, _)| target == id) {
                         self.photo_switch = None;
                         self.stop_slideshow();
@@ -2014,7 +2538,16 @@ impl App {
                     if self.fade.as_ref().is_some_and(|fade| fade.target == id) {
                         self.clear_crossfade();
                     }
-                    self.note(format!("Couldn’t play this item: {error}"));
+                    let pending = self.restore.filter(|restore| restore.id == id);
+                    if pending.is_some() {
+                        self.restore = None;
+                    }
+                    let restore = pending
+                        .and_then(|restore| restore.position)
+                        .or(stream_position);
+                    if !interrupted || self.reported_stream_end != Some(id) {
+                        self.report_failure(id, source, error, interrupted, restore);
+                    }
                 }
                 // A normal end usually precedes another Start. Polling on
                 // the next frame is enough if playback actually went idle.
@@ -2056,6 +2589,18 @@ impl App {
                     self.font_key(&name);
                     return true;
                 }
+                match name.as_str() {
+                    "focus-next" | "focus-previous" => {
+                        self.focus_step(name == "focus-previous", true);
+                        return true;
+                    }
+                    "volume-up" | "volume-down" if self.menu.is_some() => {
+                        self.focus_step(name == "volume-up", false);
+                        return true;
+                    }
+                    "enter" | "space" if self.activate_focus() => return true,
+                    _ => {}
+                }
                 let action = match name.as_str() {
                     "context" => {
                         if let Some(point) = mouse_position(&self.mpv) {
@@ -2066,18 +2611,20 @@ impl App {
                         }
                         return true;
                     }
-                    "play" => Action::Play,
+                    "play" | "space" => Action::Play,
                     "left" => Action::Skip(-10),
                     "right" => Action::Skip(10),
-                    "fullscreen" => Action::Fullscreen,
+                    "fullscreen" | "enter" => Action::Fullscreen,
                     "previous" => Action::Previous,
                     "next" => Action::Next,
-                    "volume-up" => Action::Volume(5),
-                    "volume-down" => Action::Volume(-5),
+                    "volume-up" | "wheel-up" => Action::Volume(5),
+                    "volume-down" | "wheel-down" => Action::Volume(-5),
                     "mute" => Action::Mute,
                     "captions" => Action::ToggleSubtitles,
                     "open-files" => Action::OpenFiles,
                     "playlist" => Action::Menu(Menu::Playlist),
+                    "chapters" => Action::Menu(Menu::Chapters),
+                    "playback-settings" => Action::Menu(Menu::Playback),
                     "media-info" => Action::Menu(Menu::Info),
                     "shortcuts" => Action::Menu(Menu::Shortcuts),
                     "escape" => Action::Escape,
@@ -2155,15 +2702,50 @@ impl App {
                 last_metadata = Instant::now();
             }
             let timing = Timings::read(&self.mpv);
-            if let Some(watch) = &mut self.watch {
-                watch.reached(timing.position);
+            if let Some(watch) = &mut self.watch
+                && watch.arriving()
+                && self.mpv.get("seeking").as_bool() != Some(true)
+            {
+                watch.settled(timing.position);
+            }
+            if self.opening.is_none()
+                && timing.resume_supported
+                && timing.position > 0.0
+                && let Some((id, source)) = &self.active_source
+                && is_stream(source)
+            {
+                self.stream_progress = Some(StreamProgress {
+                    id: *id,
+                    position: timing.position,
+                    duration: timing.duration,
+                });
+            }
+            // With keep-open enabled a truncated download can hit EOF
+            // without raising an End event until the next file is opened.
+            if timing.eof
+                && self.opening.is_none()
+                && let Some(progress) = &self.stream_progress
+                && self.active_file == Some(progress.id)
+                && self.reported_stream_end != Some(progress.id)
+                && progress.position + 2.0 < progress.duration
+                && let Some((_, source)) = &self.active_source
+            {
+                let (id, position) = (progress.id, progress.position);
+                self.reported_stream_end = Some(id);
+                self.report_failure(
+                    id,
+                    source.clone(),
+                    "Connection ended before the end of the video.".into(),
+                    true,
+                    Some(position),
+                );
             }
             if self.watch.is_some() && last_checkpoint.elapsed() >= Duration::from_secs(5) {
                 last_checkpoint = Instant::now();
                 self.save_history(self.mpv.playback_position());
             }
             if self.live.as_ref().is_some_and(|preview| {
-                self.mpv.get("eof-reached").as_bool() == Some(true)
+                timing.eof
                     && self
                         .mpv
                         .get("playlist-current-pos")
@@ -2223,6 +2805,8 @@ impl App {
             let show_controls = self.menu.is_some()
                 || self.stream.is_some()
                 || self.opening.is_some()
+                || self.failure.is_some()
+                || self.focus.is_some()
                 || if let Some(slideshow) = &self.slideshow {
                     self.photo_drag.is_some()
                         || slideshow.controls_until.is_some_and(|until| now < until)
@@ -2273,6 +2857,18 @@ impl App {
                 mouse: self.timing.mouse.unwrap_or((-100, -100)),
                 media: &self.media,
                 opening: self.opening.as_ref().map(|opening| opening.since.elapsed()),
+                failure: self.failure.as_ref().map(|failure| ui::FailureView {
+                    source: &failure.source,
+                    message: &failure.message,
+                    missing: failure.missing,
+                    can_skip: self.queue_snapshot.ids.len() > 1
+                        && self.queue_snapshot.index(failure.id).is_some(),
+                }),
+                bookmarks: self.history.bookmarks(),
+                history_detail: self.history_detail.as_deref(),
+                chapters: &self.chapters,
+                focus: self.focus.as_ref(),
+                tooltips: self.hovered.elapsed() >= Duration::from_millis(400),
                 photo_position: self
                     .photos
                     .as_ref()
@@ -2288,22 +2884,24 @@ impl App {
                     hover,
                     seconds: hover.fraction * self.timing.duration,
                     has_image,
+                    needs_ffmpeg: !is_stream(&self.media.path) && self.seek_preview.needs_ffmpeg(),
                 }),
-                prepare: self
-                    .prepare_target
-                    .as_ref()
-                    .filter(|_| self.playback_health.detected())
-                    .map(|target| ui::PrepareView {
-                        cached: target.cached,
-                        legacy: target.legacy.is_some(),
-                        playing: self.prepared_track.is_some(),
-                        file_name: target
-                            .output
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or("the prepared MP4"),
-                        status: prepare_status.as_ref(),
-                    }),
+                prepare: self.prepare_target.as_ref().map(|target| ui::PrepareView {
+                    cached: target.cached,
+                    legacy: target.legacy.is_some(),
+                    playing: self.prepared_track.is_some(),
+                    in_cache: target.in_cache,
+                    suggested: self.playback_health.detected()
+                        || self.prepare_job.is_some()
+                        || target.cached
+                        || self.prepared_track.is_some(),
+                    file_name: target
+                        .output
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("the prepared MP4"),
+                    status: prepare_status.as_ref(),
+                }),
                 caption: caption.as_deref(),
                 caption_style: self.subtitles.style,
                 subtitle_direction: self.subtitles.direction,
@@ -2369,6 +2967,18 @@ impl App {
                     ""
                 },
             });
+            if let Some(end) = self.focus_after_scroll.take() {
+                let targets = frame.focus_targets(false);
+                self.focus = if end { targets.last() } else { targets.first() }.cloned();
+            } else if self.keyboard_mode
+                && self.menu.is_some()
+                && self
+                    .focus
+                    .as_ref()
+                    .is_none_or(|focus| !frame.focus_targets(true).contains(focus))
+            {
+                self.focus = frame.focus_targets(false).into_iter().next();
+            }
             if resize
                 || rescale
                 || self
@@ -2584,6 +3194,18 @@ fn entry(
         fade: None,
         active_file: None,
         opening: None,
+        cancelled_open: None,
+        restore: None,
+        failure: None,
+        relink: None,
+        active_source: None,
+        stream_progress: None,
+        reported_stream_end: None,
+        chapters: Vec::new(),
+        history_detail: None,
+        focus: None,
+        keyboard_mode: false,
+        focus_after_scroll: None,
         photo_switch: None,
         zoom: PhotoZoom::Fit,
         slideshow: None,

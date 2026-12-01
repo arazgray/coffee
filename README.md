@@ -20,45 +20,46 @@
 
 ## Download
 
-**Coffee 1.12** · [Latest release](https://github.com/arazgray/coffee/releases/latest) · [SHA-256 checksums](https://github.com/arazgray/coffee/releases/download/v1.12/SHA256SUMS.txt)
+**Coffee 1.13** · [Latest release](https://github.com/arazgray/coffee/releases/latest) · [SHA-256 checksums](https://github.com/arazgray/coffee/releases/download/v1.13/SHA256SUMS.txt)
 
 | OS | Architecture |
 | --- | --- |
-| Linux — Ubuntu, Kubuntu, Debian (`.deb`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.12/coffee-1.12.0-amd64.deb) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.12/coffee-1.12.0-arm64.deb) |
-| Linux — Fedora (`.rpm`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.12/coffee-media-player-1.12.0-1.x86_64.rpm) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.12/coffee-media-player-1.12.0-1.aarch64.rpm) |
-| Linux — Arch and other distributions (`.tar.gz`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.12/coffee-1.12.0-linux-x86_64.tar.gz) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.12/coffee-1.12.0-linux-aarch64.tar.gz) |
-| macOS (`.zip`) | [Apple Silicon (ARM64)](https://github.com/arazgray/coffee/releases/download/v1.12/coffee-1.12.0-macos-arm64.zip) · [Intel (x86-64)](https://github.com/arazgray/coffee/releases/download/v1.12/coffee-1.12.0-macos-x86_64.zip) |
-| Windows (`.zip`) | [x64](https://github.com/arazgray/coffee/releases/download/v1.12/coffee-1.12.0-windows-x86_64.zip) |
+| Linux — Ubuntu, Kubuntu, Debian (`.deb`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.13/coffee-1.13.0-amd64.deb) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.13/coffee-1.13.0-arm64.deb) |
+| Linux — Fedora (`.rpm`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.13/coffee-media-player-1.13.0-1.x86_64.rpm) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.13/coffee-media-player-1.13.0-1.aarch64.rpm) |
+| Linux — Arch and other distributions (`.tar.gz`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.13/coffee-1.13.0-linux-x86_64.tar.gz) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.13/coffee-1.13.0-linux-aarch64.tar.gz) |
+| macOS (`.zip`) | [Apple Silicon (ARM64)](https://github.com/arazgray/coffee/releases/download/v1.13/coffee-1.13.0-macos-arm64.zip) · [Intel (x86-64)](https://github.com/arazgray/coffee/releases/download/v1.13/coffee-1.13.0-macos-x86_64.zip) |
+| Windows x64 | [Setup (.exe)](https://github.com/arazgray/coffee/releases/download/v1.13/coffee-1.13.0-windows-x86_64-setup.exe) · [Portable (.zip)](https://github.com/arazgray/coffee/releases/download/v1.13/coffee-1.13.0-windows-x86_64.zip) · [Runtime sources](https://github.com/arazgray/coffee/releases/download/v1.13/coffee-1.13.0-windows-x86_64-runtime-sources.zip) |
 
 ## Install
 
 Coffee requires **libmpv 0.41 or newer**.
 
 - **Ubuntu, Kubuntu, and Debian-based systems:** use the `.deb` on a release that provides libmpv 0.41 or newer. Older stock repositories may not supply a new enough version.
-- **Fedora:** use the `.rpm` on Fedora 44 or newer. **Arch and other Linux distributions:** use the Linux `.tar.gz` with your distribution's libmpv, KDialog, and `xdg-utils`. The archive contains `bin/` and `share/` directories that can be installed under a user or system prefix.
-- **Windows x64:** unzip the Windows archive. Install [MSYS2](https://www.msys2.org/) and run `pacman -S mingw-w64-ucrt-x86_64-mpv mingw-w64-ucrt-x86_64-libheif` in its **UCRT64** terminal. Launch `Coffee.exe`. Coffee looks for MSYS2 under `C:\msys64` by default, or under `MSYS2_ROOT` if set.
+- **Fedora:** use the `.rpm` on Fedora 44 or newer. **Arch and other Linux distributions:** use the Linux `.tar.gz` with your distribution’s libmpv and `xdg-utils`. For file dialogs, install your desktop’s `xdg-desktop-portal` backend or KDialog. Coffee prefers KDialog on KDE. The archive contains `bin/` and `share/` directories that can be installed under a user or system prefix.
+- **Windows x64:** the Windows packaging workflow now produces a per-user setup `.exe` and a portable ZIP, both with libmpv, libheif, and FFmpeg included. Neither needs MSYS2 on the user’s machine. Older published ZIPs that contain only `Coffee.exe` still need [MSYS2](https://www.msys2.org/) with `mingw-w64-ucrt-x86_64-mpv` and `mingw-w64-ucrt-x86_64-libheif`.
 - **macOS (Apple Silicon and Intel):** run `brew install --cask arazgray/tap/coffee` to install Coffee and its dependencies from the [project’s Homebrew tap](https://github.com/arazgray/homebrew-tap). For a manual install, run `brew install mpv libheif ffmpeg` and extract the zip for your CPU. The app is not notarized, so macOS may block it on first launch.
 
 To build from source, install Rust and run `cargo test --locked` and `cargo build --release --locked`. On Linux, `sh install.sh` installs the result for the current user. `coffee --smoke-test path/to/media` checks opening and decoding a file without creating a player window. `COFFEE_LIBMPV` can point to a different libmpv installation.
 
-**Smooth Playback** needs the FFmpeg command-line program with `libx264` and `zscale` for the software path. Seek thumbnails also use this executable. Install `ffmpeg` from your Linux package manager, `brew install ffmpeg` on macOS, or `pacman -S mingw-w64-ucrt-x86_64-ffmpeg` in MSYS2 **UCRT64** on Windows. Set `COFFEE_FFMPEG` to use a different executable. On Linux, the subtitle font picker uses `fc-list` from the `fontconfig` package.
+**Smooth Playback** needs the FFmpeg command-line program with `libx264` and `zscale` for the software path. Seek thumbnails also use it; the timeline still displays times and chapter names without it. Install `ffmpeg` from your Linux package manager or `brew install ffmpeg` on macOS. Set `COFFEE_FFMPEG` to use a different executable. On Linux, the subtitle font picker uses `fc-list` from the `fontconfig` package.
 
 ## Playback
 
 - Music and video share one playback window. Open or drop more songs and videos to add them to the playlist and start the first new item. **Open → Add files to queue** appends without interrupting active playback.
-- Opening a video or song shows an animated **Loading media…** bar until playback starts. Launching Coffee without a file still shows the usual open buttons.
-- When you reopen a local video, song, or seekable on-demand stream, **Resume from …** lets you jump to where you left off. Coffee does not seek automatically and clears the bookmark when playback finishes. History stays on this device.
+- **Cancel** stops a slow open without clearing the playlist. A failure stays visible and offers **Retry**, **Locate file**, or **Skip** when there is another queued item.
+- When you reopen a saved local video, song, or seekable on-demand stream, Coffee waits for **Resume from …** or **Start over** without overwriting the saved position. Coffee clears the bookmark when playback finishes.
+- **Continue Watching** on the empty screen and in **Open** lists unfinished items and their progress. Select an item to resume directly, or open its options to start over, locate a moved file, or remove it from the list. History stays on this device and Coffee does not autoplay when launched without a file.
 - Opening or dropping a photo creates a separate viewer without interrupting music or video.
 - **Repeat One**, just before the volume button, loops the current video or song without advancing the queue. Click it again to turn it off.
 - The **gear icon** opens playback settings, including HDR, decoder, and rendering. Use **−** and **+** around the current speed to step down or up from **1.0×**. The range is **−64×** (reverse) to **64×** (forward). Reverse is available for seekable media and uses software decoding for video. Some formats play more slowly in reverse, and embedded subtitles may not show.
 - **Audio Tracks** and **Subtitles** have separate delay controls. Use **−** to bring the sound or captions forward and **+** to delay them, in **50 ms** steps. Click the delay value to reset it to zero. Delays apply only to the current file.
-- Hover over the seek bar to see the timestamp and a thumbnail. Coffee builds a small thumbnail index in the background when you open a local video, so previews update as you move. An uncached area may take a moment on first hover. Hovering does not seek. Thumbnails use FFmpeg; seekable streams or unavailable frames show the timestamp without a thumbnail.
-- With the player focused, use **Space** or **K** to play or pause, the **arrow keys** to seek or adjust volume, and **F** or **Enter** for fullscreen. On macOS, **Command+O** opens files.
+- Hover over the seek bar to see the timestamp and a thumbnail. For media with embedded chapters, the timeline marks chapter starts and the preview includes the chapter title. Press **J** or choose **Chapters** to jump directly. Hovering does not seek. Thumbnails use FFmpeg; seekable streams or unavailable frames show the timestamp without a thumbnail.
+- With the player focused, use **Space** or **K** to play or pause, the **arrow keys** to seek or adjust volume, and **F** or **Enter** for fullscreen. Press **P** for playback settings. **Tab** and **Shift+Tab** focus controls, **↑/↓** choose menu items, and **Enter** activates the focused action. Compact windows keep the main controls visible and put extra actions under **More**. On macOS, **Command+O** opens files.
 - Open a photo to browse nearby images with **Previous** and **Next**. Photos switch without a fade or hiding the controls. Coffee preloads five photos on each side and their Live clips in the background, prioritizing the current Live clip. The RAM cache is bounded at 256 MiB (128 MiB per file); uncached files still open normally.
 - A same-named `.MOV` companion adds a **Live** badge. Click it to play the clip and automatically return to the still without adding a playlist item. Live Photo transitions blend directly into the next frame over 150 ms.
 - **Slideshow**, beside **Live** in the playback area, opens a dropdown with optional music and a **Play** button. Play enters fullscreen and crossfades to the next photo every five seconds, looping through the folder. Move the mouse to reveal the hidden controls, or press **Esc** to stop the slideshow and its music.
 - The photo bar has **Fit** (show the entire image), **Fill** (crop to fill the window), and **100%** (one image pixel per display pixel). Drag across the photo to pan along any cropped axis. The selected zoom carries over to the next photo.
-- **Open Streams** uses the player's own dark URL dialog. It accepts HLS, DASH, and direct HTTP(S) URLs. Paste with **Ctrl+V** (or **Command+V** where supported), or click a URL under **Recently streamed**, then choose **Open stream**.
+- **Open Streams** uses the player's own dark URL dialog. It accepts HLS, DASH, and direct HTTP(S) URLs. Paste with **Ctrl+V** (or **Command+V** where supported), or click a URL under **Recently streamed**, then choose **Open stream**. Changing the HLS bitrate cap reloads the stream and returns to the same position for seekable on-demand playback.
 - The **Subtitles** panel has an **LTR | RTL** switch for text captions. Select the active direction again to return to the track’s default rendering. Forced direction uses plain text with the same subtitle font, size, and outline; it does not alter image-based subtitles. Use **Font** to search installed system fonts and choose one for text subtitles, or select **System default** to reset. Coffee remembers your choice. The **Encoding** dropdown can reload an external text track with UTF-8, Windows-1256 (Arabic), or another common encoding. Subtitles move above the playback bar when it appears.
 - The playlist supports `.coffee.json` and older `.kahve.json` files, plus `.m3u`/`.m3u8` import. Playlists refer to local paths and URLs; they don't copy media.
 - Double-click a photo or video to toggle fullscreen. Double-click open space on either control bar to maximize or restore. Right-click for playback actions and the current item's containing folder or playlist entry.
@@ -66,9 +67,9 @@ To build from source, install Rust and run `cargo test --locked` and `cargo buil
 
 ## Smooth Playback
 
-When a local video keeps dropping frames or falling behind, Coffee reveals **Smooth Playback** in the upper-right corner (where **Live** appears for photos). It stays available for that video once detected. Click **Start** in the panel to pause the original and make a reusable H.264 video track at up to 1080p, keeping the frame rate and converting HDR to SDR. The panel shows progress and an ETA; you can close the panel without stopping the job or click **Cancel** to discard the partial copy. Switching to another item also cancels preparation.
+Open **Playback settings → Smooth Playback** for any supported local video. Coffee also suggests it in the upper-right corner when a video keeps dropping frames or falling behind. Click **Start** in the panel to pause the original and make a reusable H.264 video track at up to 1080p, keeping the frame rate and converting HDR to SDR. The panel shows progress and an ETA; you can close the panel without stopping the job or click **Cancel** to discard the partial copy. Switching to another item also cancels preparation.
 
-The prepared MP4 is saved beside its source, using the source’s name with `-coffee` added: `Holiday.mov` becomes `Holiday-coffee.mp4`. Coffee adds a number if necessary to avoid overwriting an existing file. The source folder must be writable to make a new copy. If a prepared copy from Coffee 1.1 or earlier is still in the old cache, **Save copy** saves it beside the original without re-encoding it.
+By default the prepared MP4 is saved beside its source: `Holiday.mov` becomes `Holiday-coffee.mp4`. Coffee adds a number if necessary to avoid overwriting an existing file. Choose **Use cache** instead for a read-only drive or to keep the prepared copy in Coffee’s user cache. If a prepared copy from Coffee 1.1 or earlier is still in the old cache, **Save copy** saves it beside the original without re-encoding it.
 
 Select **Play prepared** to use the saved video track, or **Use original** to switch back. The MP4 itself is video-only; during playback Coffee keeps the original audio, subtitles, and playlist entry. On Linux, Coffee tries Vulkan processing and VA-API encoding when supported, and falls back to CPU conversion if needed. Coffee reuses a prepared MP4 that matches the current original.
 
@@ -126,4 +127,4 @@ Coffee uses libmpv's `gpu-next` renderer. On Wayland it tries Vulkan first, keep
 
 ## Artwork and license
 
-Coffee is licensed under [MIT](LICENSE). The bundled [Lucide](assets/LUCIDE-LICENSE) assets are converted to SDR vector paths at build time. `tools/sync-icons.mjs` refreshes them with `lucide` 1.80 installed; `tools/sync-logo.sh` refreshes the logo with ImageMagick and Potrace. Neither is needed to build or run from bundled assets.
+Coffee’s own source is licensed under [MIT](LICENSE). The bundled [Lucide](assets/LUCIDE-LICENSE) assets are converted to SDR vector paths at build time. `tools/sync-icons.mjs` refreshes them with `lucide` 1.80 installed; `tools/sync-logo.sh` refreshes the logo with ImageMagick and Potrace. Neither is needed to build or run from bundled assets. The Windows downloads include third-party libraries under their own licenses; see [Windows runtime notices](packaging/WINDOWS-RUNTIME.txt).

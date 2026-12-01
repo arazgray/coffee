@@ -87,6 +87,7 @@ pub struct Target {
     hdr: bool,
     av1: bool,
     pub cached: bool,
+    pub in_cache: bool,
     pub legacy: Option<PathBuf>,
 }
 
@@ -229,7 +230,16 @@ impl Target {
             return None; // A prepared MP4 is already the light video track.
         }
         let stamp = source_stamp(&source)?;
-        let (output, cached) = sibling_output(path, stamp)?;
+        let cache = cache_output(&source);
+        let (output, cached, in_cache) = if let Some(output) = cache.as_ref()
+            && prepared_marker(output) == Some(stamp)
+        {
+            (output.clone(), true, true)
+        } else if let Some((output, cached)) = sibling_output(path, stamp) {
+            (output, cached, false)
+        } else {
+            (cache?, false, true)
+        };
         let legacy = (!cached)
             .then(|| {
                 let key = fingerprint(&source)?;
@@ -246,14 +256,28 @@ impl Target {
             hdr,
             av1,
             cached,
+            in_cache,
             legacy,
         })
+    }
+
+    pub fn in_cache(mut self) -> Result<Self, String> {
+        self.output =
+            cache_output(&self.source).ok_or("Coffee couldn’t find a user cache folder.")?;
+        self.cached = prepared_marker(&self.output) == Some(self.stamp);
+        self.in_cache = true;
+        Ok(self)
     }
 
     pub fn still_matches(&self) -> bool {
         source_stamp(&self.source) == Some(self.stamp)
             && prepared_marker(&self.output) == Some(self.stamp)
     }
+}
+
+fn cache_output(source: &Path) -> Option<PathBuf> {
+    let key = fingerprint(source)?;
+    Some(legacy_cache_directory()?.join(format!("v2-{key:016x}.mp4")))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -359,6 +383,12 @@ pub fn ffmpeg() -> Command {
     let program = env::var_os("COFFEE_FFMPEG").map(PathBuf::from);
     #[cfg(target_os = "windows")]
     let program = program.or_else(|| {
+        let bundled = env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("ffmpeg.exe")));
+        if bundled.as_ref().is_some_and(|path| path.is_file()) {
+            return bundled;
+        }
         let msys = env::var_os("MSYS2_ROOT").unwrap_or_else(|| r"C:\msys64".into());
         let path = PathBuf::from(msys).join(r"ucrt64\bin\ffmpeg.exe");
         path.is_file().then_some(path)
@@ -468,11 +498,20 @@ fn prepare(
         .output
         .parent()
         .ok_or("No folder for the prepared video.")?;
+    if target.in_cache {
+        fs::create_dir_all(dir).map_err(|e| format!("Couldn’t open the user cache: {e}"))?;
+    }
     let temp = tempfile::Builder::new()
         .prefix(".coffee-preparing-")
         .suffix(".mp4")
         .tempfile_in(dir)
-        .map_err(|e| format!("Couldn’t write next to the original video: {e}"))?
+        .map_err(|e| {
+            if target.in_cache {
+                format!("Couldn’t write to the user cache: {e}")
+            } else {
+                format!("Can’t save next to the original. Try Use cache. ({e})")
+            }
+        })?
         .into_temp_path();
     let reused = if let Some(legacy) = &target.legacy {
         let mut cmd = progress_command();
@@ -561,7 +600,7 @@ fn convert(
         .spawn()
         .map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
-                "Install FFmpeg to prepare video.".into()
+                "Install FFmpeg or set COFFEE_FFMPEG.".into()
             } else {
                 format!("Couldn’t start FFmpeg: {e}")
             }

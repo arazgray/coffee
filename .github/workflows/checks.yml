@@ -1,0 +1,30 @@
+name: Native Coffee checks
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-playback:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install test dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl gcc ffmpeg libmpv2 libgl1-mesa-dri libglx-mesa0 mesa-vulkan-drivers \
+            fonts-dejavu-core python3 xvfb xauth
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --check
+      - run: cargo test --locked
+      - run: cargo build --locked
+      - run: sh tests/linux-integration.sh

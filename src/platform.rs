@@ -17,64 +17,167 @@ fn media_extensions() -> impl Iterator<Item = &'static str> {
     .flat_map(str::split_whitespace)
 }
 
-#[cfg(target_os = "linux")]
-pub fn media_filter() -> String {
-    media_extensions()
-        .map(|ext| format!("*.{ext}"))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-#[cfg(target_os = "linux")]
-pub fn audio_filter() -> String {
-    AUDIO_EXTENSIONS
-        .split_whitespace()
-        .map(|ext| format!("*.{ext}"))
-        .collect::<Vec<_>>()
-        .join(" ")
+fn picker_filter(picker: crate::Picker) -> (&'static str, Vec<&'static str>) {
+    use crate::Picker::*;
+    match picker {
+        Files | Add | Locate => ("Media files", media_extensions().collect()),
+        SlideshowMusic => ("Audio files", AUDIO_EXTENSIONS.split_whitespace().collect()),
+        Subtitles => ("Subtitle files", vec!["srt", "vtt", "ass", "ssa", "sub"]),
+        Save => ("Coffee playlists", vec!["json"]),
+        Load => ("Playlists", vec!["json", "m3u", "m3u8"]),
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-pub fn pick(picker: crate::Picker, recent: &std::path::Path) -> Option<String> {
+pub fn pick(picker: crate::Picker, recent: &std::path::Path) -> Result<Vec<String>, String> {
     use crate::Picker::*;
+    let (label, extensions) = picker_filter(picker);
     let base = rfd::FileDialog::new()
-        .set_title("Coffee")
-        .set_directory(recent);
-    match picker {
-        Files | Add => {
-            let extensions: Vec<_> = media_extensions().collect();
-            base.add_filter("Media files", &extensions)
-                .add_filter("All files", &["*"])
-                .pick_files()
-                .map(|items| {
-                    items
-                        .iter()
-                        .map(|p| p.to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-        }
-        SlideshowMusic => base
-            .add_filter(
-                "Audio files",
-                &AUDIO_EXTENSIONS.split_whitespace().collect::<Vec<_>>(),
-            )
-            .add_filter("All files", &["*"])
-            .pick_file()
-            .map(|file| file.to_string_lossy().into_owned()),
-        Subtitles => base
-            .add_filter("Subtitle files", &["srt", "vtt", "ass", "ssa", "sub"])
-            .pick_file()
-            .map(|file| file.to_string_lossy().into_owned()),
+        .set_title(if picker == Locate {
+            "Locate media · Coffee"
+        } else {
+            "Coffee"
+        })
+        .set_directory(recent)
+        .add_filter(label, &extensions);
+    let paths = match picker {
+        Files | Add => base.add_filter("All files", &["*"]).pick_files(),
         Save => base
             .set_file_name("Playlist.coffee.json")
-            .add_filter("Coffee playlists", &["json"])
             .save_file()
-            .map(|file| file.to_string_lossy().into_owned()),
-        Load => base
-            .add_filter("Playlists", &["json", "m3u", "m3u8"])
+            .map(|path| vec![path]),
+        Locate | SlideshowMusic => base
+            .add_filter("All files", &["*"])
             .pick_file()
-            .map(|file| file.to_string_lossy().into_owned()),
+            .map(|path| vec![path]),
+        Subtitles | Load => base.pick_file().map(|path| vec![path]),
+    };
+    Ok(paths
+        .unwrap_or_default()
+        .into_iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect())
+}
+
+#[cfg(target_os = "linux")]
+pub fn pick(picker: crate::Picker, recent: &std::path::Path) -> Result<Vec<String>, String> {
+    let kde = env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| {
+        desktop
+            .split(':')
+            .any(|name| name.eq_ignore_ascii_case("kde"))
+    });
+    if kde && let Ok(paths) = kdialog_pick(picker, recent) {
+        return Ok(paths);
+    }
+    portal_pick(picker, recent).or_else(|portal_error| {
+        if kde {
+            Err(portal_error)
+        } else {
+            kdialog_pick(picker, recent).map_err(|_| portal_error)
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn portal_pick(picker: crate::Picker, recent: &std::path::Path) -> Result<Vec<String>, String> {
+    use crate::Picker::*;
+    use ashpd::{
+        Error,
+        desktop::{
+            ResponseError,
+            file_chooser::{FileFilter, OpenFileRequest, SaveFileRequest},
+        },
+    };
+    let (label, extensions) = picker_filter(picker);
+    let filter = extensions
+        .iter()
+        .fold(FileFilter::new(label), |filter, ext| {
+            filter.glob(&format!("*.{ext}"))
+        });
+    let recent = recent.is_dir().then_some(recent);
+    let choices = pollster::block_on(async {
+        if picker == Save {
+            SaveFileRequest::default()
+                .title("Save playlist · Coffee")
+                .current_name("Playlist.coffee.json")
+                .filter(filter)
+                .current_folder::<&std::path::Path>(recent)?
+                .send()
+                .await?
+                .response()
+        } else {
+            OpenFileRequest::default()
+                .title(if picker == Locate {
+                    "Locate media · Coffee"
+                } else {
+                    "Open · Coffee"
+                })
+                .multiple(matches!(picker, Files | Add))
+                .filters([filter, FileFilter::new("All files").glob("*")])
+                .current_folder::<&std::path::Path>(recent)?
+                .send()
+                .await?
+                .response()
+        }
+    });
+    match choices {
+        Ok(choices) => Ok(choices
+            .uris()
+            .iter()
+            .filter_map(|uri| uri.to_file_path().ok())
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect()),
+        Err(Error::Response(ResponseError::Cancelled)) => Ok(Vec::new()),
+        Err(error) => {
+            eprintln!("Coffee file picker: {error}");
+            Err(
+                "No file chooser. Install your desktop’s xdg-desktop-portal backend or KDialog."
+                    .into(),
+            )
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn kdialog_pick(picker: crate::Picker, recent: &std::path::Path) -> Result<Vec<String>, String> {
+    use crate::Picker::*;
+    let (label, extensions) = picker_filter(picker);
+    let patterns = extensions
+        .iter()
+        .map(|ext| format!("*.{ext}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let multi = matches!(picker, Files | Add);
+    let mut dialog = crate::dialog();
+    if multi {
+        dialog.args(["--multiple", "--separate-output"]);
+    }
+    if picker == Save {
+        dialog
+            .arg("--getsavefilename")
+            .arg(recent.join("Playlist.coffee.json"))
+            .arg("*.coffee.json|Coffee playlists");
+    } else {
+        dialog
+            .arg("--getopenfilename")
+            .arg(recent)
+            .arg(format!("{patterns}|{label}\n*|All files"));
+    }
+    let output = dialog.output().map_err(|error| error.to_string())?;
+    match output.status.code() {
+        Some(0) => {
+            let text = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
+            let text = text.strip_suffix('\n').unwrap_or(&text);
+            Ok(if multi {
+                text.lines().map(str::to_owned).collect()
+            } else if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![text.to_owned()]
+            })
+        }
+        Some(1) => Ok(Vec::new()),
+        _ => Err("KDialog could not open the file chooser.".into()),
     }
 }
 
@@ -184,7 +287,13 @@ pub fn open_target(target: &OsStr) -> std::io::Result<()> {
 pub fn error_dialog(message: &str) {
     #[cfg(target_os = "linux")]
     if env::var_os("DISPLAY").is_some() || env::var_os("WAYLAND_DISPLAY").is_some() {
-        let _ = crate::dialog().args(["--error", message]).status();
+        if crate::dialog().args(["--error", message]).status().is_err() {
+            let _ = Command::new("zenity")
+                .args(["--error", "--title=Coffee"])
+                .arg("--text")
+                .arg(message)
+                .status();
+        }
     }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {

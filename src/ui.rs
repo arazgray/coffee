@@ -1,11 +1,12 @@
 use crate::{
     fonts::Catalog,
     gpu::{DecodeChoice, DecoderGpu},
+    history::Bookmark,
     prepare::{Method, Status},
     scale::{PERCENT, pixels},
     state::{
-        DelayTrack, Hdr, Kind, Media, PhotoZoom, RenderMode, Step, SyncDelay, display_name,
-        is_stream, time,
+        Chapter, DelayTrack, Hdr, Kind, Media, PhotoZoom, RenderMode, Step, SyncDelay,
+        display_name, is_stream, time,
     },
     subtitles::{CaptionStyle, Direction, ENCODINGS, Encoding},
 };
@@ -28,6 +29,10 @@ const SEEK_PREVIEW_WIDTH: i32 = 400;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Menu {
     Open,
+    More,
+    Continue,
+    HistoryItem,
+    Chapters,
     Slideshow,
     Prepare,
     Context,
@@ -55,6 +60,16 @@ pub enum Action {
     OpenStream,
     SubmitStream,
     CancelStream,
+    CancelOpen,
+    RetryFailure,
+    LocateFailure,
+    SkipFailure,
+    DismissFailure,
+    ResumeSaved(String),
+    RestartSaved(String),
+    HistoryDetails(String),
+    RemoveSaved(String),
+    LocateSaved(String),
     RecallStream(usize),
     ScrollStream(usize),
     OpenSubtitles,
@@ -68,11 +83,13 @@ pub enum Action {
     Scroll(i32),
     Play,
     Resume(f64),
-    DismissResume,
+    StartOver,
+    Chapter(f64),
     Previous,
     Next,
     LivePhoto,
     StartPreparation,
+    PrepareInCache,
     CancelPreparation,
     PlayPrepared,
     PlayOriginal,
@@ -209,6 +226,9 @@ pub struct Frame {
     opacity: u8,
     interactive: bool,
     panel_style: bool,
+    panel_start: Option<usize>,
+    row_hits: Option<(usize, usize)>,
+    pub menu_scroll: Option<(usize, usize)>,
 }
 
 impl Frame {
@@ -222,6 +242,9 @@ impl Frame {
             opacity: 255,
             interactive: true,
             panel_style: false,
+            panel_start: None,
+            row_hits: None,
+            menu_scroll: None,
         }
     }
     pub fn osd(&self) -> &str {
@@ -229,6 +252,103 @@ impl Frame {
     }
     pub fn resolution(&self) -> (i32, i32) {
         self.layout.logical
+    }
+
+    pub fn focus_targets(&self, tab: bool) -> Vec<Action> {
+        let (start, end) = self
+            .row_hits
+            .filter(|_| !tab)
+            .unwrap_or((self.panel_start.unwrap_or(0), self.hits.len()));
+        let mut hits: Vec<_> = self.hits[start..end]
+            .iter()
+            .filter(|(_, action)| match action {
+                Action::ClickStage | Action::ClickBar | Action::DragWindow | Action::Scroll(0) => {
+                    false
+                }
+                Action::Scroll(_) | Action::Escape => tab,
+                _ => true,
+            })
+            .collect();
+        hits.sort_by_key(|(rect, _)| (rect.y / 4, rect.x));
+        let mut ordered = Vec::new();
+        for (_, action) in hits {
+            if !ordered.contains(action) {
+                ordered.push(action.clone());
+            }
+        }
+        ordered
+    }
+
+    fn focus_ring(&mut self, focus: Option<&Action>) {
+        let Some(action) = focus else { return };
+        let Some(&(rect, _)) = self.hits[self.panel_start.unwrap_or(0)..]
+            .iter()
+            .find(|(_, target)| target == action)
+        else {
+            return;
+        };
+        // Keep the content visible inside the outline.
+        for line in [
+            Rect::new(rect.x, rect.y, rect.w, 2),
+            Rect::new(rect.x, rect.y + rect.h - 2, rect.w, 2),
+            Rect::new(rect.x, rect.y, 2, rect.h),
+            Rect::new(rect.x + rect.w - 2, rect.y, 2, rect.h),
+        ] {
+            self.rect(line, 0, ACCENT, 0);
+        }
+    }
+
+    fn tooltip(&mut self, v: View<'_>) {
+        let Some(&(rect, ref action)) = self
+            .hits
+            .iter()
+            .rev()
+            .find(|(rect, _)| rect.contains(v.mouse))
+        else {
+            return;
+        };
+        let label = match action {
+            Action::Play if v.paused => "Play · Space / K",
+            Action::Play => "Pause · Space / K",
+            Action::Previous if v.media.kind == Kind::Image => "Previous photo · ← / [",
+            Action::Next if v.media.kind == Kind::Image => "Next photo · → / ]",
+            Action::Previous => "Previous item · [",
+            Action::Next => "Next item · ]",
+            Action::Skip(-10) => "Back 10 seconds · ←",
+            Action::Skip(10) => "Forward 10 seconds · →",
+            Action::RepeatOne => "Repeat current item",
+            Action::Mute if v.muted => "Unmute · M",
+            Action::Mute => "Mute · M",
+            Action::Fullscreen if v.fullscreen => "Exit fullscreen · Esc",
+            Action::Fullscreen => "Fullscreen · F",
+            Action::Menu(Menu::More) => "More playback controls",
+            Action::Menu(Menu::Playlist) => "Playlist · L",
+            Action::Menu(Menu::Subtitles) => "Subtitles · C to toggle",
+            Action::Menu(Menu::Audio) => "Audio tracks",
+            Action::Menu(Menu::Playback) => "Playback settings · P",
+            Action::Menu(Menu::Info) => "Media details · I",
+            Action::Menu(Menu::Shortcuts) => "Keyboard shortcuts · ?",
+            Action::HistoryDetails(_) => "History options",
+            _ => return,
+        };
+        let width = (label.chars().count() as i32 * 7 + 16).min(v.w - 12);
+        let x = (rect.x + (rect.w - width) / 2).clamp(6, v.w - width - 6);
+        let y = if rect.y > v.h / 2 {
+            rect.y - 27
+        } else {
+            rect.y + rect.h + 4
+        };
+        self.rect(Rect::new(x, y, width, 23), 5, LINE, 0);
+        self.rect(Rect::new(x + 1, y + 1, width - 2, 21), 4, PANEL, 0);
+        self.text(
+            x + width / 2,
+            y + 11,
+            11,
+            5,
+            TEXT,
+            false,
+            &shorten(label, ((width - 12) / 7).max(5) as usize),
+        );
     }
     pub fn volume_at(&self, point: (i32, i32), dragging: bool) -> Option<u8> {
         let logical = self.layout.logical_point(point);
@@ -438,6 +558,8 @@ pub struct PrepareView<'a> {
     pub cached: bool,
     pub legacy: bool,
     pub playing: bool,
+    pub in_cache: bool,
+    pub suggested: bool,
     pub file_name: &'a str,
     pub status: Option<&'a Status>,
 }
@@ -461,6 +583,15 @@ pub struct TimelineView {
     pub hover: SeekHover,
     pub seconds: f64,
     pub has_image: bool,
+    pub needs_ffmpeg: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct FailureView<'a> {
+    pub source: &'a str,
+    pub message: &'a str,
+    pub missing: bool,
+    pub can_skip: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -471,6 +602,12 @@ pub struct View<'a> {
     pub mouse: (i32, i32),
     pub media: &'a Media,
     pub opening: Option<Duration>,
+    pub failure: Option<FailureView<'a>>,
+    pub bookmarks: &'a [Bookmark],
+    pub history_detail: Option<&'a str>,
+    pub chapters: &'a [Chapter],
+    pub focus: Option<&'a Action>,
+    pub tooltips: bool,
     pub photo_position: Option<(usize, usize)>,
     pub live_available: bool,
     pub live_playing: bool,
@@ -528,7 +665,7 @@ fn bottom_height(view: View<'_>) -> i32 {
 }
 
 fn video_bar_height(w: i32) -> i32 {
-    if w < 670 { 91 } else { 62 }
+    if w < 280 { 91 } else { 62 }
 }
 
 fn seek_track(w: i32, bar_y: i32) -> Rect {
@@ -562,12 +699,23 @@ pub fn seek_hover((w, h): (i32, i32), backing_scale: f64, point: (i32, i32)) -> 
     })
 }
 
-fn timeline_preview(f: &mut Frame, t: TimelineView) {
+fn timeline_preview(f: &mut Frame, t: TimelineView, chapters: &[Chapter]) {
+    let title = chapters
+        .iter()
+        .rev()
+        .find(|chapter| chapter.seconds <= t.seconds);
+    let mut label = title.map_or_else(
+        || time(t.seconds),
+        |chapter| format!("{} · {}", time(t.seconds), chapter.title),
+    );
+    if t.needs_ffmpeg {
+        label.push_str(" · Install FFmpeg for thumbnails");
+    }
     let outer = t.hover.box_rect;
     let rect = if t.has_image {
         outer
     } else {
-        let wide = outer.w.min(74);
+        let wide = outer.w.min((label.chars().count() as i32 * 8 + 24).max(74));
         Rect::new(
             outer.x + (outer.w - wide) / 2,
             outer.y + outer.h - 24,
@@ -594,7 +742,7 @@ fn timeline_preview(f: &mut Frame, t: TimelineView) {
         5,
         TEXT,
         true,
-        &time(t.seconds),
+        &shorten(&label, ((rect.w - 12) / 7).max(5) as usize),
     );
 }
 
@@ -640,9 +788,14 @@ pub fn draw(mut v: View<'_>) -> Frame {
         f.rect(Rect::new(0, 0, w, h), 0, "0C0B0A", 0);
     }
     if let Some(elapsed) = v.opening {
-        loading_bar(&mut f, w, h, elapsed);
+        loading_bar(&mut f, v, elapsed);
     } else if empty {
-        let center = h / 2 - pixels(24);
+        let inline_history = !v.bookmarks.is_empty() && v.failure.is_none() && w >= 310 && h >= 350;
+        let center = if inline_history {
+            (h / 3).max(85)
+        } else {
+            (h / 2 - pixels(24)).max(72)
+        };
         f.text(
             w / 2,
             center - pixels(21),
@@ -662,8 +815,8 @@ pub fn draw(mut v: View<'_>) -> Frame {
             "Drop videos, music, or images here to get started.",
         );
         let gap = pixels(7);
-        let width = ((w - 25) / 3).clamp(66, pixels(120));
-        let left = (w - width * 3 - 2 * gap) / 2;
+        let width = ((w - 2 * gap) / 2).min(pixels(126));
+        let left = (w - width * 2 - gap) / 2;
         f.panel_style = true;
         for (i, label, icon, opts, action) in [
             (
@@ -680,7 +833,6 @@ pub fn draw(mut v: View<'_>) -> Frame {
                 (false, true),
                 Action::OpenStream,
             ),
-            (2, "Open IPTV", "Tv", (false, false), Action::ClickStage),
         ] {
             f.labeled_button(
                 Rect::new(
@@ -694,6 +846,18 @@ pub fn draw(mut v: View<'_>) -> Frame {
                 v,
                 opts,
                 action,
+            );
+        }
+        if inline_history {
+            home_history(&mut f, v, center + pixels(84));
+        } else if !v.bookmarks.is_empty() && v.failure.is_none() {
+            let width = (w - 16).min(pixels(184));
+            f.button(
+                Rect::new((w - width) / 2, center + pixels(78), width, pixels(30)),
+                "Continue Watching",
+                v,
+                (false, true),
+                Action::Menu(Menu::Continue),
             );
         }
         f.panel_style = false;
@@ -754,7 +918,7 @@ pub fn draw(mut v: View<'_>) -> Frame {
         top(&mut f, v);
         bottom(&mut f, v);
         if let Some(timeline) = v.timeline {
-            timeline_preview(&mut f, timeline);
+            timeline_preview(&mut f, timeline, v.chapters);
         }
         if v.resize_grips {
             resize_grips(&mut f, w, h);
@@ -762,7 +926,7 @@ pub fn draw(mut v: View<'_>) -> Frame {
         if v.slideshow_playing {
             photo_actions(&mut f, v);
         }
-        if let Some(prepare) = v.prepare {
+        if let Some(prepare) = v.prepare.filter(|prepare| prepare.suggested) {
             let rect = prepare_anchor(v);
             let busy = matches!(prepare.status, Some(Status::Running(..)));
             f.labeled_button(
@@ -810,7 +974,16 @@ pub fn draw(mut v: View<'_>) -> Frame {
             &shorten(status, (width / 7) as usize),
         );
     }
+    if v.menu.is_none() && v.stream.is_none() && v.opening.is_none() {
+        if let Some(failure) = v.failure {
+            failure_panel(&mut f, v, failure);
+        }
+        if v.tooltips && v.timeline.is_none() {
+            f.tooltip(v);
+        }
+    }
     if let Some(menu) = v.menu {
+        f.panel_start = Some(f.hits.len());
         f.panel_style = true;
         if menu == Menu::Prepare {
             if let Some(prepare) = v.prepare {
@@ -844,15 +1017,133 @@ pub fn draw(mut v: View<'_>) -> Frame {
     if let Some(stream) = v.stream {
         stream_panel(&mut f, v, stream);
     }
+    f.focus_ring(v.focus);
     f
 }
 
-fn loading_bar(f: &mut Frame, w: i32, h: i32, elapsed: Duration) {
+fn home_history(f: &mut Frame, v: View<'_>, y: i32) {
+    let width = (v.w - 24).min(pixels(430));
+    let x = (v.w - width) / 2;
+    let end = v.h - bottom_height(v) - 10;
+    let count = ((end - y - 34) / 29).clamp(1, 3) as usize;
+    f.button(
+        Rect::new(x, y, width, 26),
+        "Continue Watching",
+        v,
+        (false, true),
+        Action::Menu(Menu::Continue),
+    );
+    for (index, mark) in v.bookmarks.iter().take(count).enumerate() {
+        let top = y + 30 + index as i32 * 29;
+        let row = Rect::new(x, top, width - 32, 26);
+        if row.contains(v.mouse) {
+            f.rect(row, 5, PANEL, 0);
+        }
+        let progress = bookmark_progress(mark);
+        f.text(x + 7, top + 6, 12, 7, ACCENT, false, &progress);
+        let inset = (progress.chars().count() as i32 * 7 + 20).max(56);
+        f.text(
+            x + inset,
+            top + 6,
+            12,
+            7,
+            TEXT,
+            false,
+            &shorten(&mark.label(), ((row.w - inset - 5) / 7).max(4) as usize),
+        );
+        f.hit(row, Action::ResumeSaved(mark.source.clone()));
+        f.icon_button(
+            Rect::new(x + width - 29, top, 27, 26),
+            "Info",
+            v,
+            false,
+            true,
+            Action::HistoryDetails(mark.source.clone()),
+        );
+    }
+}
+
+fn bookmark_progress(mark: &Bookmark) -> String {
+    let position = time(mark.seconds);
+    mark.duration
+        .filter(|duration| duration.is_finite() && *duration > mark.seconds)
+        .map_or_else(
+            || position.clone(),
+            |duration| format!("{position} / {}", time(duration)),
+        )
+}
+
+fn failure_panel(f: &mut Frame, v: View<'_>, failure: FailureView<'_>) {
+    let width = (v.w - 20).min(pixels(471));
+    let x = (v.w - width) / 2;
+    let y = 54;
+    let limit = ((width - 38) / 7).max(7) as usize;
+    let height = 96;
+    f.rect(Rect::new(x, y, width, height), 9, LINE, 0);
+    f.rect(Rect::new(x + 1, y + 1, width - 2, height - 2), 8, PANEL, 0);
+    f.hit(Rect::new(x, y, width, height), Action::Scroll(0));
+    let title = if failure.source.is_empty() {
+        "Couldn’t play this item".into()
+    } else {
+        format!("Couldn’t play this item · {}", display_name(failure.source))
+    };
+    f.text(x + 11, y + 11, 12, 7, ACCENT, true, &shorten(&title, limit));
+    f.text(
+        x + 11,
+        y + 33,
+        12,
+        7,
+        MUTED,
+        false,
+        &shorten(failure.message, limit),
+    );
+    f.icon_button(
+        Rect::new(x + width - 25, y + 2, 23, 23),
+        "X",
+        v,
+        false,
+        true,
+        Action::DismissFailure,
+    );
+    let button_w = (width - 28).min(122);
+    f.button(
+        Rect::new(x + 10, y + 57, button_w, 29),
+        if failure.missing {
+            "Locate file…"
+        } else {
+            "Retry"
+        },
+        v,
+        (true, true),
+        if failure.missing {
+            Action::LocateFailure
+        } else {
+            Action::RetryFailure
+        },
+    );
+    if failure.can_skip && width >= 180 {
+        f.button(
+            Rect::new(
+                x + button_w + 16,
+                y + 57,
+                (width - button_w - 26).min(90),
+                29,
+            ),
+            "Skip",
+            v,
+            (false, true),
+            Action::SkipFailure,
+        );
+    }
+}
+
+fn loading_bar(f: &mut Frame, v: View<'_>, elapsed: Duration) {
+    let (w, h) = (v.w, v.h);
     let width = pixels(220).min(w - 16);
     let center = w / 2;
-    let y = h / 2;
+    let y = h / 2 - 12;
     f.rect(
-        Rect::new(center - width / 2, y - pixels(30), width, pixels(60)),
+        Rect::new(center - width / 2, y - pixels(30), width, pixels(94)),
         pixels(9),
         PANEL,
         9,
@@ -883,6 +1174,8 @@ fn loading_bar(f: &mut Frame, w: i32, h: i32, elapsed: Duration) {
         ACCENT,
         0,
     );
+    let button = Rect::new(center - 40, y + 30, 80, 29);
+    f.button(button, "Cancel", v, (false, true), Action::CancelOpen);
 }
 
 fn photo_actions(f: &mut Frame, v: View<'_>) {
@@ -950,6 +1243,11 @@ fn prepare_panel(f: &mut Frame, v: View<'_>, prepare: PrepareView<'_>) {
     let panel_room = (v.h - bottom_height(v) - 51).max(base);
     let line_width = ((width - pixels(24)) / pixels(7)).max(8) as usize;
     let filename = &format!("MP4: {}", prepare.file_name);
+    let destination = if prepare.in_cache {
+        "Saves to Coffee’s user cache."
+    } else {
+        "Saves the MP4 next to the original."
+    };
     let (messages, action, label, primary): (&[&str], _, _, _) = match prepare.status {
         Some(Status::Running(method, _)) => (
             &[
@@ -958,7 +1256,7 @@ fn prepare_panel(f: &mut Frame, v: View<'_>, prepare: PrepareView<'_>) {
                 } else {
                     "Making a reusable 1080p SDR copy."
                 },
-                "Saving next to the original.",
+                destination,
                 filename,
             ],
             Action::CancelPreparation,
@@ -1008,7 +1306,7 @@ fn prepare_panel(f: &mut Frame, v: View<'_>, prepare: PrepareView<'_>) {
         _ => (
             &[
                 "Makes a reusable 1080p SDR copy for smoother playback.",
-                "Saves the MP4 next to the original.",
+                destination,
                 filename,
                 "Uses the GPU when available and pauses this video while it works.",
                 "Your original stays untouched.",
@@ -1143,12 +1441,27 @@ fn prepare_panel(f: &mut Frame, v: View<'_>, prepare: PrepareView<'_>) {
         (primary, true),
         action,
     );
+    if running.is_none()
+        && !prepare.in_cache
+        && !prepare.playing
+        && !prepare.ready()
+        && width >= 181
+    {
+        let cache_w = (width - button_w - 25).min(pixels(115));
+        f.button(
+            Rect::new(x + pixels(10), y + height - pixels(37), cache_w, pixels(29)),
+            "Use cache",
+            v,
+            (false, true),
+            Action::PrepareInCache,
+        );
+    }
 }
 
 fn resume_button(f: &mut Frame, v: View<'_>, seconds: f64) {
     let mut available = v.w - 24;
     let mut y = 57;
-    if v.prepare.is_some() && v.controls_opacity > 0 {
+    if v.prepare.is_some_and(|prepare| prepare.suggested) && v.controls_opacity > 0 {
         let side_by_side = prepare_anchor(v).x - 18;
         if side_by_side < 148 && v.h - bottom_height(v) >= 133 {
             y = 96;
@@ -1159,8 +1472,8 @@ fn resume_button(f: &mut Frame, v: View<'_>, seconds: f64) {
     if available < 60 {
         return;
     }
-    let dismiss_w = if available >= 148 { 32 } else { 0 };
-    let width = (available - dismiss_w).min(186);
+    let stacked = available < 192;
+    let width = (available - if stacked { 0 } else { 94 }).min(176);
     let action = Rect::new(12, y, width, 32);
     let label = if width >= 150 {
         format!("Resume from {}", time(seconds))
@@ -1170,19 +1483,23 @@ fn resume_button(f: &mut Frame, v: View<'_>, seconds: f64) {
         "Resume".into()
     };
     f.button(action, &label, v, (true, true), Action::Resume(seconds));
-    if dismiss_w > 0 {
-        f.button(
-            Rect::new(action.x + width + 3, action.y, dismiss_w - 3, action.h),
-            "×",
-            v,
-            (false, true),
-            Action::DismissResume,
-        );
-    }
+    f.button(
+        if stacked {
+            Rect::new(12, y + 36, width.min(92), 31)
+        } else {
+            Rect::new(12 + width + 4, y, 89, 32)
+        },
+        "Start over",
+        v,
+        (false, true),
+        Action::StartOver,
+    );
 }
 
 fn stream_panel(f: &mut Frame, v: View<'_>, stream: StreamView<'_>) {
     f.hits.clear();
+    f.panel_start = Some(0);
+    f.row_hits = None;
     f.seek = None;
     f.volume = None;
     f.panel_style = true;
@@ -1429,7 +1746,7 @@ fn bottom(f: &mut Frame, v: View<'_>) {
     f.rect(Rect::new(0, y, v.w, 1), 0, LINE, 0);
     f.hit(Rect::new(0, y, v.w, height), Action::ClickBar);
     let row = y + if image { 4 } else { 20 };
-    let right_row = if v.w < 670 && !image { row + 32 } else { row };
+    let right_row = row;
     if !image {
         let slider = seek_track(v.w, y);
         let bar_w = slider.w;
@@ -1446,7 +1763,15 @@ fn bottom(f: &mut Frame, v: View<'_>) {
             let progress = (bar_w as f64 * portion) as i32;
             f.rect(Rect::new(13, y + 9, progress, 4), 2, ACCENT, 0);
             f.rect(Rect::new(10 + progress, y + 6, 9, 9), 4, "F5B78D", 0);
-            if f.interactive && v.menu.is_none() {
+            for chapter in v
+                .chapters
+                .iter()
+                .filter(|chapter| chapter.seconds > 0.0 && chapter.seconds < v.duration)
+            {
+                let mark = (bar_w as f64 * chapter.seconds / v.duration).round() as i32;
+                f.rect(Rect::new(13 + mark, y + 7, 2, 8), 1, TEXT, 10);
+            }
+            if f.interactive && v.menu.is_none() && v.seekable {
                 f.seek = Some(slider);
             }
         }
@@ -1458,6 +1783,10 @@ fn bottom(f: &mut Frame, v: View<'_>) {
             !none,
             Action::Play,
         );
+    }
+    if !image && v.w < 680 {
+        compact_video_controls(f, v, row, none);
+        return;
     }
     let x = if image { 9 } else { 44 };
     let (index, total) = v
@@ -1609,6 +1938,88 @@ fn bottom(f: &mut Frame, v: View<'_>) {
     }
 }
 
+fn compact_video_controls(f: &mut Frame, v: View<'_>, row: i32, none: bool) {
+    let right_row = if v.w < 280 { row + 32 } else { row };
+    let start = v.w - 110;
+    let controls = [
+        (
+            "Captions",
+            Some(Menu::Subtitles),
+            Action::Menu(Menu::Subtitles),
+        ),
+        ("Ellipsis", Some(Menu::More), Action::Menu(Menu::More)),
+        (
+            if v.fullscreen { "Minimize" } else { "Expand" },
+            None,
+            Action::Fullscreen,
+        ),
+    ];
+    for (i, (icon, menu, action)) in controls.into_iter().enumerate() {
+        f.icon_button(
+            Rect::new(start + i as i32 * 34, right_row, 32, 32),
+            icon,
+            v,
+            menu.is_some() && v.menu == menu,
+            true,
+            action,
+        );
+    }
+    f.icon_button(
+        Rect::new(45, row, 32, 32),
+        if v.muted || v.volume == 0.0 {
+            "VolumeX"
+        } else {
+            "Volume2"
+        },
+        v,
+        false,
+        true,
+        Action::Mute,
+    );
+    let edge = if right_row == row { start } else { v.w - 6 };
+    let left = 82;
+    let space = edge - left;
+    let slider = if space >= 112 {
+        (space - 81).min(60)
+    } else {
+        0
+    };
+    if slider > 0 {
+        let filled = if v.muted {
+            0
+        } else {
+            (slider as f64 * v.volume.clamp(0.0, 100.0) / 100.0).round() as i32
+        };
+        f.rect(Rect::new(left, row + 15, slider, 3), 2, "514944", 0);
+        f.rect(Rect::new(left, row + 15, filled, 3), 2, ACCENT, 0);
+        f.rect(Rect::new(left + filled - 4, row + 12, 8, 8), 4, "F5B78D", 0);
+        if f.interactive && v.menu.is_none() {
+            f.volume = Some(VolumeSlider {
+                hit: Rect::new(left - 4, row + 3, slider + 9, 26),
+                left,
+                width: slider,
+            });
+        }
+    }
+    if !none && space - slider >= 39 {
+        let label = if space - slider >= 81 && v.duration > 0.0 {
+            format!("{} / {}", time(v.position), time(v.duration))
+        } else {
+            time(v.position)
+        };
+        let x = left + if slider == 0 { 0 } else { slider + 8 };
+        f.text(
+            x,
+            row + 10,
+            11,
+            7,
+            TEXT,
+            false,
+            &shorten(&label, ((edge - x) / 6).max(5) as usize),
+        );
+    }
+}
+
 fn photo_zoom(f: &mut Frame, v: View<'_>, x: i32, y: i32) {
     f.rect(Rect::new(x, y, 120, 32), 6, LINE, 0);
     f.rect(Rect::new(x + 1, y + 1, 118, 30), 5, "211A16", 0);
@@ -1644,7 +2055,7 @@ struct Row {
     label: String,
     action: Option<Action>,
     active: bool,
-    remove: Option<usize>,
+    trailing: Option<(&'static str, Action)>,
     stepper: Option<Stepper>,
 }
 
@@ -1659,7 +2070,7 @@ fn row(label: impl Into<String>, action: Action) -> Row {
         label: label.into(),
         action: Some(action),
         active: false,
-        remove: None,
+        trailing: None,
         stepper: None,
     }
 }
@@ -1668,7 +2079,7 @@ fn note(label: impl Into<String>) -> Row {
         label: label.into(),
         action: None,
         active: false,
-        remove: None,
+        trailing: None,
         stepper: None,
     }
 }
@@ -1677,7 +2088,7 @@ fn selected(label: impl Into<String>, action: Action, active: bool) -> Row {
         label: label.into(),
         action: Some(action),
         active,
-        remove: None,
+        trailing: None,
         stepper: None,
     }
 }
@@ -1777,7 +2188,103 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
                 row("Add files to queue", Action::AddFiles),
                 row("Open a stream…", Action::OpenStream),
             ]);
+            if !v.bookmarks.is_empty() {
+                rows.push(row("Continue Watching", Action::Menu(Menu::Continue)));
+            }
             "OPEN"
+        }
+        Menu::More => {
+            let index = v.media.index.unwrap_or_default();
+            if index > 0 {
+                rows.push(row("Previous item · [", Action::Previous));
+            }
+            if index + 1 < v.media.playlist.len() {
+                rows.push(row("Next item · ]", Action::Next));
+            }
+            if v.seekable && v.resume.is_none() {
+                rows.push(row("Back 10 seconds · ←", Action::Skip(-10)));
+                rows.push(row("Forward 10 seconds · →", Action::Skip(10)));
+            }
+            if matches!(v.media.kind, Kind::Video | Kind::Music) {
+                rows.push(selected(
+                    "Repeat current item",
+                    Action::RepeatOne,
+                    v.repeat_one,
+                ));
+                rows.push(row("Audio tracks", Action::Menu(Menu::Audio)));
+            }
+            if !v.chapters.is_empty() {
+                rows.push(row("Chapters · J", Action::Menu(Menu::Chapters)));
+            }
+            rows.extend([
+                row("Playlist · L", Action::Menu(Menu::Playlist)),
+                row("Playback settings", Action::Menu(Menu::Playback)),
+                row("Media details · I", Action::Menu(Menu::Info)),
+            ]);
+            "MORE CONTROLS"
+        }
+        Menu::Continue => {
+            for mark in v.bookmarks.iter().take(50) {
+                let mut item = row(
+                    format!("{}  ·  {}", bookmark_progress(mark), mark.label()),
+                    Action::ResumeSaved(mark.source.clone()),
+                );
+                item.trailing = Some(("Info", Action::HistoryDetails(mark.source.clone())));
+                rows.push(item);
+            }
+            if rows.is_empty() {
+                rows.push(note("Unfinished videos and music will appear here."));
+            }
+            "CONTINUE WATCHING"
+        }
+        Menu::HistoryItem => {
+            if let Some(mark) = v
+                .bookmarks
+                .iter()
+                .find(|mark| Some(mark.source.as_str()) == v.history_detail)
+            {
+                rows.push(note(mark.label()));
+                rows.push(row(
+                    format!("Resume from {}", time(mark.seconds)),
+                    Action::ResumeSaved(mark.source.clone()),
+                ));
+                rows.push(row(
+                    "Play from start",
+                    Action::RestartSaved(mark.source.clone()),
+                ));
+                if !is_stream(&mark.source) {
+                    rows.push(row(
+                        "Locate file…",
+                        Action::LocateSaved(mark.source.clone()),
+                    ));
+                }
+                rows.push(row(
+                    "Remove from history",
+                    Action::RemoveSaved(mark.source.clone()),
+                ));
+            }
+            rows.push(row(
+                "Back to Continue Watching",
+                Action::Menu(Menu::Continue),
+            ));
+            "HISTORY OPTIONS"
+        }
+        Menu::Chapters => {
+            let active = v
+                .chapters
+                .iter()
+                .rposition(|chapter| chapter.seconds <= v.position);
+            for (index, chapter) in v.chapters.iter().enumerate() {
+                rows.push(selected(
+                    format!("{}  ·  {}", time(chapter.seconds), chapter.title),
+                    Action::Chapter(chapter.seconds),
+                    active == Some(index),
+                ));
+            }
+            if rows.is_empty() {
+                rows.push(note("This media has no embedded chapters."));
+            }
+            "CHAPTERS"
         }
         Menu::Slideshow => {
             rows.push(note("5 seconds per photo · loops"));
@@ -1822,7 +2329,7 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
                     Action::Jump(i),
                     v.media.index == Some(i),
                 );
-                r.remove = Some(i);
+                r.trailing = Some(("X", Action::Remove(i)));
                 rows.push(r);
             }
             if rows.is_empty() {
@@ -1914,12 +2421,22 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
                         }));
                     }
                 }
-                Catalog::Failed => rows.push(note("Couldn’t read the system fonts.")),
+                Catalog::Failed => rows.push(note(if cfg!(target_os = "linux") {
+                    "No font list. Check that fontconfig (fc-list) is installed."
+                } else {
+                    "Couldn’t read the system fonts."
+                })),
                 _ => rows.push(note("Loading system fonts…")),
             }
             "SUBTITLE FONT"
         }
         Menu::Playback => {
+            if v.prepare.is_some() {
+                rows.push(row("Smooth Playback…", Action::Menu(Menu::Prepare)));
+            }
+            if !v.chapters.is_empty() {
+                rows.push(row("Chapters · J", Action::Menu(Menu::Chapters)));
+            }
             if matches!(v.media.kind, Kind::Video | Kind::Music) {
                 rows.push(note(if v.seekable {
                     "Speed · −64× reverse / +64× forward"
@@ -1945,7 +2462,7 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
                     row("Rendering quality", Action::Menu(Menu::Rendering)),
                 ]);
             }
-            if is_stream(&v.media.path) {
+            if v.media.hls {
                 rows.push(note("HLS bitrate cap · reloads the stream"));
                 for (label, value) in [
                     ("Best available", "max"),
@@ -2047,6 +2564,10 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
                 },
                 "L  —  Playlist",
                 "I  —  Media details",
+                "J  —  Chapters",
+                "P  —  Playback settings",
+                "Tab / Shift+Tab  —  Focus controls",
+                "↑ / ↓ / Enter  —  Choose a menu item",
                 "Esc  —  Close panel or exit fullscreen",
                 "Esc  —  Stop slideshow",
             ] {
@@ -2070,6 +2591,7 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
     let max_rows = (available / row_height).clamp(1, 12) as usize;
     let max_scroll = rows.len().saturating_sub(max_rows);
     let scroll = v.scroll.min(max_scroll);
+    f.menu_scroll = Some((scroll, max_scroll));
     let end = (scroll + max_rows).min(rows.len());
     let height = (end - scroll) as i32 * row_height + header + footer;
     let (x, y) = match menu {
@@ -2185,6 +2707,7 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
     }
     let track_rows = matches!(menu, Menu::Audio | Menu::Subtitles);
     let row_inset = if track_rows { CONTROL_INSET } else { pixels(5) };
+    let row_start = f.hits.len();
     for (i, item) in rows.into_iter().skip(scroll).take(end - scroll).enumerate() {
         let row_y = y + header - pixels(4) + i as i32 * row_height;
         let r = Rect::new(x + row_inset, row_y, width - 2 * row_inset, pixels(26));
@@ -2201,7 +2724,7 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
                 0,
             );
         }
-        let reserved = pixels(if item.remove.is_some() {
+        let reserved = pixels(if item.trailing.is_some() {
             65
         } else if item.active {
             38
@@ -2230,23 +2753,26 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
         }
         if item.active {
             f.icon(
-                x + width - inset_delta - pixels(if item.remove.is_some() { 39 } else { 18 }),
+                x + width - inset_delta - pixels(if item.trailing.is_some() { 39 } else { 18 }),
                 row_y + pixels(13),
                 pixels(14),
                 "Check",
                 ACCENT,
             );
         }
-        if let Some(i) = item.remove {
+        if let Some((icon, action)) = item.trailing {
             f.icon_button(
                 Rect::new(x + width - pixels(30), row_y + 1, pixels(23), pixels(24)),
-                "X",
+                icon,
                 v,
                 false,
                 true,
-                Action::Remove(i),
+                action,
             );
         }
+    }
+    if f.hits.len() > row_start {
+        f.row_hits = Some((row_start, f.hits.len()));
     }
     if menu == Menu::Subtitles {
         subtitle_options(f, v, x, y + height - footer, width);
@@ -2416,7 +2942,7 @@ mod tests {
                 .lines()
                 .any(|line| line.ends_with("Resume from 12:34"))
         );
-        for action in [Action::Resume(754.25), Action::DismissResume] {
+        for action in [Action::Resume(754.25), Action::StartOver] {
             let (r, _) = frame
                 .hits
                 .iter()
@@ -2573,6 +3099,12 @@ mod tests {
             mouse: (0, 0),
             media,
             opening: None,
+            failure: None,
+            bookmarks: &[],
+            history_detail: None,
+            chapters: &[],
+            focus: None,
+            tooltips: false,
             photo_position: None,
             live_available: false,
             live_playing: false,
@@ -2800,6 +3332,8 @@ mod tests {
             (Some(&Status::Ready), Action::PlayPrepared),
         ] {
             v.prepare = Some(PrepareView {
+                in_cache: false,
+                suggested: true,
                 cached: false,
                 legacy: false,
                 playing: false,
@@ -2841,7 +3375,7 @@ mod tests {
                 ..Media::default()
             };
             let mut view = video(&media);
-            for width in [1100, 280] {
+            for width in [1100, 810] {
                 view.w = width;
                 let off = draw(view);
                 let (repeat, _) = off
@@ -2860,6 +3394,36 @@ mod tests {
             view.live_playing = true;
             assert!(!draw(view).hits.iter().any(|(_, a)| *a == Action::RepeatOne));
         }
+    }
+
+    #[test]
+    fn compact_player_keeps_primary_controls_and_more_can_be_navigated() {
+        let media = Media {
+            kind: Kind::Video,
+            ..Media::default()
+        };
+        let mut v = video(&media);
+        v.w = 410;
+        let frame = draw(v);
+        assert!(frame.seek.is_some());
+        let controls = frame.focus_targets(true);
+        for action in [
+            Action::Play,
+            Action::Mute,
+            Action::Menu(Menu::Subtitles),
+            Action::Menu(Menu::More),
+            Action::Fullscreen,
+        ] {
+            assert!(controls.contains(&action));
+        }
+        assert!(!controls.contains(&Action::RepeatOne));
+        v.menu = Some(Menu::More);
+        v.focus = Some(&Action::RepeatOne);
+        let menu = draw(v);
+        assert!(menu.focus_targets(false).contains(&Action::RepeatOne));
+        assert!(!menu.focus_targets(true).contains(&Action::Mute));
+        v.repeat_one = true;
+        assert_ne!(menu.osd(), draw(v).osd());
     }
 
     #[test]

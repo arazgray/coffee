@@ -109,6 +109,7 @@ struct Api {
     destroy: unsafe extern "C" fn(Handle),
     set_option_string: unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int,
     command: unsafe extern "C" fn(Handle, *const *const c_char) -> c_int,
+    command_async: unsafe extern "C" fn(Handle, u64, *const *const c_char) -> c_int,
     command_ret: unsafe extern "C" fn(Handle, *const *const c_char, *mut Node) -> c_int,
     get_property: unsafe extern "C" fn(Handle, *const c_char, c_int, *mut c_void) -> c_int,
     observe_property: unsafe extern "C" fn(Handle, u64, *const c_char, c_int) -> c_int,
@@ -133,7 +134,18 @@ impl Api {
                     None
                 }
             })
-            .ok_or_else(|| format!("Cannot load libmpv 0.41 or newer: {error}"))?;
+            .ok_or_else(|| {
+                let help = if std::env::var_os("COFFEE_LIBMPV").is_some() {
+                    "Check the COFFEE_LIBMPV path and its dependencies."
+                } else if cfg!(windows) {
+                    "Reinstall Coffee using the setup installer, or keep all DLLs beside Coffee.exe."
+                } else if cfg!(target_os = "macos") {
+                    "Install mpv with Homebrew, or reinstall the Coffee cask."
+                } else {
+                    "Install libmpv2 (Debian/Ubuntu) or mpv-libs (Fedora) from your package manager."
+                };
+                format!("Cannot load libmpv 0.41 or newer. {help}\n\n{error}")
+            })?;
         unsafe {
             macro_rules! symbol {
                 ($symbol:literal) => {
@@ -147,6 +159,7 @@ impl Api {
                 destroy: symbol!("mpv_terminate_destroy"),
                 set_option_string: symbol!("mpv_set_option_string"),
                 command: symbol!("mpv_command"),
+                command_async: symbol!("mpv_command_async"),
                 command_ret: symbol!("mpv_command_ret"),
                 get_property: symbol!("mpv_get_property"),
                 observe_property: symbol!("mpv_observe_property"),
@@ -325,6 +338,7 @@ impl Engine {
             ("demuxer-max-bytes", "256MiB"),
             ("demuxer-max-back-bytes", "48MiB"),
             ("cache-pause-wait", "2"),
+            ("network-timeout", "20"),
             ("volume-max", "100"),
             ("title", "Coffee"),
             ("audio-client-name", "Coffee"),
@@ -466,6 +480,14 @@ impl Engine {
     }
 
     pub fn command(&self, args: &[&str]) -> Result<(), String> {
+        self.run_command(args, false)
+    }
+
+    pub fn command_async(&self, args: &[&str]) -> Result<(), String> {
+        self.run_command(args, true)
+    }
+
+    fn run_command(&self, args: &[&str], asynchronous: bool) -> Result<(), String> {
         let strings = args
             .iter()
             .map(|x| CString::new(*x))
@@ -473,7 +495,13 @@ impl Engine {
             .map_err(|_| "Invalid command argument")?;
         let mut argv: Vec<_> = strings.iter().map(|s| s.as_ptr()).collect();
         argv.push(ptr::null());
-        let code = unsafe { (self.api.command)(self.handle, argv.as_ptr()) };
+        let code = unsafe {
+            if asynchronous {
+                (self.api.command_async)(self.handle, 0, argv.as_ptr())
+            } else {
+                (self.api.command)(self.handle, argv.as_ptr())
+            }
+        };
         if code < 0 {
             Err(self.api.error(code))
         } else {

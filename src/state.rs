@@ -224,6 +224,36 @@ pub struct Track {
     pub cover: bool,
 }
 
+pub struct Chapter {
+    pub seconds: f64,
+    pub title: String,
+}
+
+impl Chapter {
+    pub fn read(mpv: &Engine) -> Vec<Self> {
+        let value = mpv.get("chapter-list");
+        let mut chapters: Vec<Self> = value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(2048)
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let seconds = entry["time"]
+                    .as_f64()
+                    .filter(|time| time.is_finite() && *time >= 0.0)?;
+                let title = entry["title"]
+                    .as_str()
+                    .filter(|title| !title.trim().is_empty())
+                    .map_or_else(|| format!("Chapter {}", index + 1), str::to_owned);
+                Some(Self { seconds, title })
+            })
+            .collect();
+        chapters.sort_by(|a, b| a.seconds.total_cmp(&b.seconds));
+        chapters
+    }
+}
+
 #[derive(Default)]
 pub struct Media {
     pub path: String,
@@ -242,6 +272,7 @@ pub struct Media {
     pub decoder: String,
     pub software_av1: bool,
     pub high_rate_4k: bool,
+    pub hls: bool,
 }
 
 fn string(v: &Value) -> String {
@@ -279,6 +310,11 @@ impl Media {
 
     pub fn read(mpv: &Engine) -> Self {
         let path = string(&mpv.get("path"));
+        let format = string(&mpv.get("file-format"));
+        let hls = is_stream(&path)
+            && (format.contains("hls")
+                || url::Url::parse(&path)
+                    .is_ok_and(|url| url.path().to_ascii_lowercase().ends_with(".m3u8")));
         let source = mpv.get("video-params");
         let target = mpv.get("video-target-params");
         let raw_tracks = mpv.get("track-list");
@@ -456,6 +492,7 @@ impl Media {
             decoder,
             software_av1,
             high_rate_4k,
+            hls,
         }
     }
 }

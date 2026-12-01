@@ -148,6 +148,10 @@ impl Preview {
         self.hovering
     }
 
+    pub fn needs_ffmpeg(&self) -> bool {
+        self.unavailable
+    }
+
     fn cancel_jobs(&self) {
         if let Some((_, work)) = &self.indexing {
             work.cancel();

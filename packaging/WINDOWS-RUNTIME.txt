@@ -1,0 +1,13 @@
+Coffee Windows runtime
+======================
+
+The bundled build includes libmpv and FFmpeg libraries obtained from MSYS2
+UCRT64. The combined program is distributed under the GNU General Public
+License, version 3. See licenses/GPL-3.txt. Coffee's own source is available
+under the MIT license; other components retain their own licenses. See the
+files in licenses/ and MSYS2-packages.txt there for the package versions and
+source locations.
+
+The GitHub release that provides this binary also provides Coffee's source
+and a matching Windows runtime sources ZIP, at:
+https://github.com/arazgray/coffee/releases

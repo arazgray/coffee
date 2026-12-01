@@ -18,7 +18,7 @@ import socket
 import subprocess
 import sys
 import tempfile
-from threading import Thread
+from threading import Event, Thread
 import time
 
 
@@ -38,7 +38,14 @@ class MediaServer(SimpleHTTPRequestHandler):
 
     def send_head(self):
         # urllib's standard file handler doesn't implement byte ranges.
-        path = Path(self.translate_path(self.path))
+        route = self.path.split("?", 1)[0]
+        if route == "/recover.mp4" and not self.server.available.is_set():
+            self.send_error(503)
+            return None
+        if route == "/stall.mp4":
+            self.server.unstall.wait(12)
+        path = (Path(self.translate_path(self.path)) if route != "/stall.mp4"
+                else Path(self.directory) / "remote.mp4")
         if not path.is_file():
             self.send_error(404)
             return None
@@ -60,6 +67,8 @@ class MediaServer(SimpleHTTPRequestHandler):
         self.remaining = end - start + 1
         self.send_header("Content-Length", str(self.remaining))
         self.end_headers()
+        if route == "/interrupted.mp4" and not self.server.complete.is_set():
+            self.remaining = min(self.remaining, max(0, total // 2 - start))
         file = path.open("rb")
         file.seek(start)
         return file
@@ -143,13 +152,23 @@ def main(executable, probe):
         state = root / "state"
         saved = state / "coffee" / "playback-history.json"
         config = {"XDG_RUNTIME_DIR": name, "XDG_STATE_HOME": str(state),
-                  "XDG_CONFIG_HOME": str(root / "config"), "COFFEE_LIBMPV": probe,
-                  "COFFEE_TEST_IPC": str(ipc), "COFFEE_TEST_OSD": str(overlay)}
-        a, b, c = (root / entry for entry in ("Local clip.mp4", "remote.mp4", "next.mp4"))
+                   "XDG_CONFIG_HOME": str(root / "config"), "COFFEE_LIBMPV": probe,
+                   "XDG_CACHE_HOME": str(root / "cache"),
+                   "COFFEE_TEST_IPC": str(ipc), "COFFEE_TEST_OSD": str(overlay)}
+        a, b, c, remember, recover = (root / entry for entry in
+                                      ("Local clip.mp4", "remote.mp4", "next.mp4", "Remember.mp4", "recover.mp4"))
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=320x180:r=30:d=30",
                         "-c:v", "mpeg4", "-movflags", "+faststart", a], check=True)
-        for path in (b, c):
+        for path in (b, c, remember, recover):
             path.write_bytes(a.read_bytes())
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=20:d=16",
+                        "-c:v", "mpeg4", "-movflags", "+faststart", root / "interrupted.mp4"], check=True)
+        metadata = root / "chapters.txt"
+        metadata.write_text(";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=12000\ntitle=First\n"
+                            "[CHAPTER]\nTIMEBASE=1/1000\nSTART=12000\nEND=30000\ntitle=Second\n")
+        chaptered = root / "Chapters.mkv"
+        subprocess.run(["ffmpeg", "-v", "error", "-i", a, "-i", metadata, "-map_chapters", "1",
+                        "-codec", "copy", chaptered], check=True)
         vod_playlist = root / "video.m3u8"
         subprocess.run(
             ["ffmpeg", "-v", "error", "-i", a, "-c:v", "libx264", "-preset", "ultrafast",
@@ -158,18 +177,29 @@ def main(executable, probe):
         live_playlist.write_text(vod_playlist.read_text().replace("#EXT-X-PLAYLIST-TYPE:VOD\n", "")
                                  .replace("#EXT-X-ENDLIST\n", ""))
         server = ThreadingHTTPServer(("127.0.0.1", 0), partial(MediaServer, directory=name))
+        server.available, server.unstall, server.complete = Event(), Event(), Event()
         Thread(target=server.serve_forever, daemon=True).start()
         host = f"http://127.0.0.1:{server.server_port}"
         remote, remote_other = host + "/remote.mp4?token=test", host + "/next.mp4"
         vod, live = host + "/video.m3u8", host + "/live.m3u8"
+        offline, stall = host + "/recover.mp4", host + "/stall.mp4"
+        interrupted = host + "/interrupted.mp4"
+        renamed = root / "Renamed.mp4"
+        picker = root / "kdialog"
+        picker.write_text('#!/bin/sh\nprintf "%s\\n" "$COFFEE_TEST_LOCATED"\n')
+        picker.chmod(0o755)
 
         @contextmanager
-        def player(*paths, wait_for_media=True):
+        def player(*paths, wait_for_media=True, locate=None):
             ipc.unlink(missing_ok=True)
             overlay.unlink(missing_ok=True)
+            env = {**os.environ, **config}
+            if locate is not None:
+                env.update(XDG_CURRENT_DESKTOP="KDE", COFFEE_TEST_LOCATED=str(locate),
+                           PATH=str(root) + os.pathsep + env["PATH"])
             with (root / "coffee.log").open("w+") as log:
                 proc = subprocess.Popen([executable, *map(str, paths)],
-                                        env={**os.environ, **config}, stdout=log, stderr=subprocess.STDOUT)
+                                        env=env, stdout=log, stderr=subprocess.STDOUT)
                 try:
                     wait(ipc.is_socket, "Coffee IPC did not start")
                     with socket.socket(socket.AF_UNIX) as peer:
@@ -248,11 +278,81 @@ def main(executable, probe):
             with player(vod) as app:
                 app.set("pause", True)
                 app.resume("Resume from 0:11", 11.5)
+                app.seek(17.2)
+                app.call("keypress", "p")
+                app.click("Up to 8 Mbps")
+                wait(lambda: "Loading media" not in app.ass()
+                     and str(app.get("hls-bitrate")) == "8000000"
+                     and app.get("pause") and abs((app.get("time-pos") or 0) - 17.2) < .3,
+                     "HLS bitrate reload didn’t preserve the paused position")
             with player(live) as app:
                 assert not app.get("duration") or not app.get("seekable") or app.get("partially-seekable")
             assert live not in positions(), "A live stream was given a bookmark"
             assert json.loads(saved.read_text())["streams"][:2] == [live, vod]
             print("Verified recent URL recall, local/HTTP/HLS resume across restarts, live stream history, and cleanup at EOF.")
+
+            with player(remember) as app:
+                app.seek(20)
+            with player(remember) as app:
+                wait(lambda: app.label("Resume from 0:20") and app.get("pause"),
+                     "Media did not wait for a resume choice")
+                time.sleep(5.25)  # Longer than the background checkpoint interval.
+                assert app.get("time-pos") < 1 and positions()[str(remember)] == 20
+            assert positions()[str(remember)] == 20
+            with player() as app:
+                app.click("Remember")
+                wait(lambda: app.get("path") == str(remember) and (app.get("time-pos") or 0) >= 20
+                     and not app.get("pause"), "Continue Watching did not open at the saved position")
+            with player(remember) as app:
+                app.click("Start over")
+                wait(lambda: not app.get("pause") and (app.get("time-pos") or 0) < 2,
+                     "Start over did not begin from the start")
+                assert str(remember) not in positions()
+                app.seek(15)
+            remember.rename(renamed)
+            with player(locate=renamed) as app:
+                app.click("Remember")
+                wait(lambda: app.get("path") == str(renamed) and (app.get("time-pos") or 0) >= 15,
+                     "Locating a moved file didn’t relink and resume the bookmark")
+            assert str(remember) not in positions() and str(renamed) in positions()
+            with player(chaptered) as app:
+                app.set("pause", True)
+                app.call("keypress", "j")
+                wait(lambda: app.label("0:12  ·  Second"), "Chapter list did not load from media")
+                app.call("keypress", "DOWN")
+                app.call("keypress", "DOWN")
+                app.call("keypress", "ENTER")
+                wait(lambda: abs((app.get("time-pos") or 0) - 12) < .3, "Keyboard didn't select the second chapter")
+            print("Verified pending bookmarks, Continue Watching, relink, explicit restart, and keyboard chapter navigation.")
+
+            with player(offline, wait_for_media=False) as app:
+                wait(lambda: app.label("Retry"), "An unavailable stream did not offer Retry")
+                server.available.set()
+                app.click("Retry")
+                wait(lambda: app.get("path") == offline and app.get("time-pos") is not None
+                     and not app.label("Retry"), "Retry did not recover when the connection returned")
+
+            with player(interrupted) as app:
+                app.set("speed", 3)
+                wait(lambda: app.label("Retry"), "A connection interrupted mid-file didn’t offer Retry")
+                stopped = app.get("time-pos") or positions().get(interrupted, 0)
+                assert 2 < stopped < 14, stopped
+                app.set("speed", 1)
+                server.complete.set()
+                app.click("Retry")
+                wait(lambda: not app.label("Retry") and not app.get("pause")
+                     and not app.get("seeking") and abs((app.get("time-pos") or 0) - stopped) < .8,
+                     "Retry did not return to the point where the stream was interrupted")
+
+            try:
+                with player(stall, c, wait_for_media=False) as app:
+                    wait(lambda: app.label("Loading media…"), "A slow stream did not show the loading panel")
+                    app.click("Cancel")
+                    wait(lambda: app.get("idle-active") and not app.label("Loading media…"),
+                         "Cancel did not return to the idle player")
+                    assert [entry["filename"] for entry in app.get("playlist")] == [stall, str(c)]
+            finally:
+                server.unstall.set()
 
             # Hold back a local file until the initial window has drawn.
             slow = root / "slow.mp4"
@@ -281,9 +381,27 @@ def main(executable, probe):
 
             with player(root / "missing.mp4", wait_for_media=False) as app:
                 wait(lambda: app.label("Open Files") and app.label("Open Streams")
-                     and not app.label("Loading media…") and "Couldn’t play this item" in app.ass(),
+                     and not app.label("Loading media…") and app.label("Locate file…"),
                      "A failed open did not return to the empty player")
-            print("Verified animated loading on direct file open, fallback after an error, and the idle launcher.")
+            missing = root / "missing-queue-item.mp4"
+            with player(a, missing, c) as app:
+                app.call("playlist-play-index", 1)
+                wait(lambda: app.label("Locate file…") and app.label("Skip"),
+                     "Missing queue item had no recovery actions")
+                app.click("Skip")
+                wait(lambda: app.get("path") == str(c) and not app.label("Skip"),
+                     "Skip didn’t continue with the next playable queue item")
+                assert [entry["filename"] for entry in app.get("playlist")] == [str(a), str(c)]
+            with player(c) as app:
+                app.call("keypress", "p")
+                app.click("Smooth Playback…")
+                app.click("Use cache")
+                app.click("Play prepared")
+                wait(lambda: (app.get("current-tracks/video/title") or "").startswith("Coffee"),
+                     "Smooth Playback did not select the prepared track")
+                assert list((root / "cache" / "coffee" / "prepared").glob("v2-*.mp4"))
+                assert not (root / "next-coffee.mp4").exists()
+            print("Verified connection recovery, loading cancellation, missing queue entries, and the Smooth Playback cache.")
         finally:
             server.shutdown()
             server.server_close()

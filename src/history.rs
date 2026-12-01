@@ -1,4 +1,7 @@
-use crate::{library, state::is_stream};
+use crate::{
+    library,
+    state::{display_name, is_stream},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
@@ -18,10 +21,26 @@ struct Data {
     positions: Vec<Bookmark>,
 }
 
-#[derive(Deserialize, Serialize)]
-struct Bookmark {
-    source: String,
-    seconds: f64,
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Bookmark {
+    pub source: String,
+    pub seconds: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+}
+
+impl Bookmark {
+    pub fn label(&self) -> String {
+        self.title.clone().unwrap_or_else(|| {
+            if is_stream(&self.source) {
+                display_name(&stream_label(&self.source))
+            } else {
+                display_name(&self.source)
+            }
+        })
+    }
 }
 
 #[derive(Default)]
@@ -34,22 +53,48 @@ pub struct History {
 pub struct Watch {
     source: String,
     resume: Option<f64>,
+    title: Option<String>,
+    arriving: Option<f64>,
 }
 
 impl Watch {
-    pub fn offer(&self, position: f64, duration: f64) -> Option<f64> {
-        self.resume
-            .filter(|&seconds| position < seconds && seconds < duration)
+    pub fn offer(&self, duration: f64) -> Option<f64> {
+        self.resume.filter(|&seconds| seconds < duration)
     }
 
-    pub fn reached(&mut self, position: f64) {
-        if self.resume.is_some_and(|seconds| position >= seconds) {
-            self.dismiss();
+    pub fn awaiting_choice(&self) -> bool {
+        self.resume.is_some()
+    }
+
+    pub fn arriving(&self) -> bool {
+        self.arriving.is_some()
+    }
+
+    pub fn choose(&mut self, position: Option<f64>) {
+        self.resume = None;
+        self.arriving = position;
+    }
+
+    pub fn settled(&mut self, position: f64) {
+        if self
+            .arriving
+            .is_some_and(|target| (target - position).abs() <= 1.0)
+        {
+            self.arriving = None;
         }
     }
 
-    pub fn dismiss(&mut self) {
-        self.resume = None;
+    pub fn title(&mut self, title: &str) {
+        // Stream metadata sometimes contains the full, credentialed URL.
+        if !is_stream(&self.source) && !title.is_empty() {
+            self.title = Some(
+                title
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(160)
+                    .collect(),
+            );
+        }
     }
 }
 
@@ -75,7 +120,10 @@ impl History {
             .retain(|url| valid_source(url) && is_stream(url) && library::normalize(url).is_some());
         data.streams.truncate(RECENT_LIMIT);
         data.positions.retain(|mark| {
-            valid_source(&mark.source) && mark.seconds.is_finite() && mark.seconds >= 1.0
+            valid_source(&mark.source)
+                && mark.seconds.is_finite()
+                && mark.seconds >= 1.0
+                && library::normalize(&mark.source).is_some()
         });
         data.positions.truncate(POSITION_LIMIT);
         Self {
@@ -89,31 +137,54 @@ impl History {
         &self.data.streams
     }
 
+    pub fn bookmarks(&self) -> &[Bookmark] {
+        &self.data.positions
+    }
+
+    pub fn remove(&mut self, source: &str) {
+        let len = self.data.positions.len();
+        self.data.positions.retain(|mark| mark.source != source);
+        self.dirty |= len != self.data.positions.len();
+    }
+
+    pub fn relocate(&mut self, source: &str, replacement: &str) -> Option<String> {
+        let source = source_key(source)?;
+        let replacement = source_key(replacement)?;
+        if replacement == source {
+            return self
+                .data
+                .positions
+                .iter()
+                .any(|mark| mark.source == source)
+                .then_some(replacement);
+        }
+        if let Some(mut mark) = self
+            .data
+            .positions
+            .iter()
+            .find(|mark| mark.source == source)
+            .cloned()
+        {
+            self.remove(&source);
+            self.remove(&replacement);
+            mark.source.clone_from(&replacement);
+            mark.title = None;
+            self.data.positions.insert(0, mark);
+            self.dirty = true;
+            return Some(replacement);
+        }
+        None
+    }
+
     pub fn watch(&mut self, input: &str) -> Option<Watch> {
-        if !valid_source(input) {
-            return None;
-        }
-        let source = library::normalize(input)?;
-        if !valid_source(&source) {
-            return None;
-        }
-        let source = if is_stream(&source) {
+        let source = source_key(input)?;
+        if is_stream(&source) {
             if self.data.streams.first() != Some(&source) {
                 self.data.streams.retain(|url| *url != source);
                 self.data.streams.insert(0, source.clone());
                 self.data.streams.truncate(RECENT_LIMIT);
                 self.dirty = true;
             }
-            source
-        } else {
-            // A file URI, a relative path, or a symlink should find the same bookmark.
-            fs::canonicalize(&source)
-                .ok()
-                .and_then(|path| path.into_os_string().into_string().ok())
-                .unwrap_or(source)
-        };
-        if !valid_source(&source) {
-            return None;
         }
         let resume = self
             .data
@@ -121,18 +192,24 @@ impl History {
             .iter()
             .find(|mark| mark.source == source)
             .map(|mark| mark.seconds);
-        Some(Watch { source, resume })
+        Some(Watch {
+            source,
+            resume,
+            title: None,
+            arriving: None,
+        })
     }
 
     pub fn checkpoint(&mut self, watch: &Watch, position: f64, duration: f64) {
-        if !position.is_finite() || !duration.is_finite() || position >= duration {
+        if watch.awaiting_choice()
+            || watch.arriving.is_some()
+            || !position.is_finite()
+            || !duration.is_finite()
+            || position >= duration
+        {
             return;
         }
         if position < 1.0 {
-            // Don't erase an existing bookmark just by opening and immediately closing.
-            if watch.resume.is_none() {
-                self.finish(watch);
-            }
             return;
         }
         if self
@@ -149,6 +226,8 @@ impl History {
             Bookmark {
                 source: watch.source.clone(),
                 seconds: position,
+                duration: Some(duration),
+                title: watch.title.clone(),
             },
         );
         self.data.positions.truncate(POSITION_LIMIT);
@@ -156,11 +235,12 @@ impl History {
     }
 
     pub fn finish(&mut self, watch: &Watch) {
-        let len = self.data.positions.len();
-        self.data
-            .positions
-            .retain(|mark| mark.source != watch.source);
-        self.dirty |= len != self.data.positions.len();
+        self.remove(&watch.source);
+    }
+
+    pub fn start_over(&mut self, watch: &mut Watch) {
+        self.finish(watch);
+        watch.choose(None);
     }
 
     pub fn flush(&mut self) -> io::Result<()> {
@@ -179,6 +259,23 @@ impl History {
         self.dirty = false;
         Ok(())
     }
+}
+
+fn source_key(input: &str) -> Option<String> {
+    if !valid_source(input) {
+        return None;
+    }
+    let source = library::normalize(input)?;
+    let source = if is_stream(&source) {
+        source
+    } else {
+        // File URIs, relative paths and symlinks share a bookmark.
+        fs::canonicalize(&source)
+            .ok()
+            .and_then(|path| path.into_os_string().into_string().ok())
+            .unwrap_or(source)
+    };
+    valid_source(&source).then_some(source)
 }
 
 fn valid_source(source: &str) -> bool {
@@ -255,17 +352,47 @@ mod tests {
         history.flush().unwrap();
         let mut history = History::read(file);
         let local = history.watch(local.to_str().unwrap()).unwrap();
-        assert_eq!(local.offer(0.0, 30.0), Some(12.25));
-        assert_eq!(local.offer(0.0, 10.0), None);
+        assert_eq!(local.offer(30.0), Some(12.25));
+        assert_eq!(local.offer(10.0), None);
         history.checkpoint(&local, 0.1, 30.0);
         assert_eq!(
-            history.watch(uri.as_str()).unwrap().offer(0.0, 30.0),
+            history.watch(uri.as_str()).unwrap().offer(30.0),
             Some(12.25)
         );
         let stream = history.watch(remote).unwrap();
-        assert_eq!(stream.offer(0.0, 30.0), Some(21.5));
+        assert_eq!(stream.offer(30.0), Some(21.5));
         history.finish(&stream);
-        assert_eq!(history.watch(remote).unwrap().offer(0.0, 30.0), None);
+        assert_eq!(history.watch(remote).unwrap().offer(30.0), None);
+    }
+
+    #[test]
+    fn unresolved_resume_cannot_overwrite_a_bookmark_and_relink_moves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.mkv");
+        let moved = dir.path().join("moved.mkv");
+        let file = dir.path().join("history.json");
+        let mut history = History::read(file.clone());
+        let original = original.to_str().unwrap();
+        let moved = moved.to_str().unwrap();
+        let watch = history.watch(original).unwrap();
+        history.checkpoint(&watch, 20.0, 30.0);
+        history.flush().unwrap();
+        let mut history = History::read(file);
+        let mut watch = history.watch(original).unwrap();
+        history.checkpoint(&watch, 4.0, 30.0);
+        assert_eq!(history.bookmarks()[0].seconds, 20.0);
+        watch.choose(Some(20.0));
+        history.checkpoint(&watch, 4.0, 30.0);
+        assert_eq!(history.bookmarks()[0].seconds, 20.0);
+        watch.settled(20.0);
+        history.checkpoint(&watch, 21.0, 30.0);
+        assert_eq!(history.bookmarks()[0].seconds, 21.0);
+        assert_eq!(history.relocate(original, moved).as_deref(), Some(moved));
+        assert_eq!(history.bookmarks()[0].source, moved);
+        assert_eq!(history.bookmarks()[0].duration, Some(30.0));
+        let mut watch = history.watch(moved).unwrap();
+        history.start_over(&mut watch);
+        assert!(history.bookmarks().is_empty());
     }
 
     #[test]

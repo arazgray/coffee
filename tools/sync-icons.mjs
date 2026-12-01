@@ -7,7 +7,7 @@ const chrome = [
   'Headphones', 'Info', 'Keyboard', 'Link2', 'ListVideo', 'Minimize', 'Music2',
   'Pause', 'Play', 'Plus', 'Repeat1', 'RotateCcw', 'RotateCw', 'Settings',
   'SkipBack', 'SkipForward', 'Tv', 'Volume2', 'VolumeX', 'X',
-  'ChevronUp', 'Minus', 'Square', 'SquarePlay',
+  'ChevronUp', 'Minus', 'Square', 'SquarePlay', 'Ellipsis',
 ];
 function icon(name) {
   const children = lucide[name].map(([tag, attrs]) =>

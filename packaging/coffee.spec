@@ -5,7 +5,8 @@ Summary: Coffee native media player
 License: MIT AND ISC
 URL: https://github.com/arazgray/coffee
 Requires: mpv-libs >= 0.41
-Requires: kdialog, xdg-utils
+Requires: xdg-utils
+Recommends: (xdg-desktop-portal or kdialog)
 Recommends: libheif, fontconfig
 %global debug_package %{nil}
 

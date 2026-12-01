@@ -57,23 +57,41 @@ jobs:
         with:
           msystem: UCRT64
           update: true
-          install: mingw-w64-ucrt-x86_64-mpv mingw-w64-ucrt-x86_64-libheif
-      - shell: msys2 {0}
+          install: >-
+            python binutils mingw-w64-ucrt-x86_64-mpv
+            mingw-w64-ucrt-x86_64-libheif mingw-w64-ucrt-x86_64-ffmpeg
+      - name: Stage Coffee and its runtime
+        shell: msys2 {0}
         run: |
-          echo "MSYS2_ROOT=$(cygpath -w /)" >> "$GITHUB_ENV"
+          mkdir -p staging dist
+          version="$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)"
+          cp target/release/coffee.exe staging/Coffee.exe
+          cp README.md LICENSE assets/LUCIDE-LICENSE staging/
+          /usr/bin/python3 packaging/windows-runtime.py "$MINGW_PREFIX" staging "dist/coffee-${version}-windows-x86_64-runtime-sources.zip"
       - shell: pwsh
         run: |
           $Version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
-          New-Item -ItemType Directory -Force -Path dist, staging
-          Copy-Item target/release/coffee.exe staging/Coffee.exe
-          Copy-Item -Path README.md, LICENSE, assets/LUCIDE-LICENSE -Destination staging/
           Compress-Archive -Path staging/* -DestinationPath "dist/coffee-${Version}-windows-x86_64.zip"
-      - name: Decode media with the packaged Windows executable
+          choco install innosetup --yes --no-progress
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $ISCC = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe" | Select-Object -First 1
+          if (!$ISCC) { throw "Inno Setup compiler was not found" }
+          & $ISCC.FullName "/DAppVersion=$Version" "/O$PWD\dist" packaging/windows.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Verify a standalone Windows installation
         shell: pwsh
         run: |
-          Expand-Archive -Path (Get-ChildItem dist/*.zip).FullName -DestinationPath installed
+          $env:MSYS2_ROOT = "$PWD\not-an-msys2-install"
+          $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notmatch '(?i)msys64|\\ucrt64\\' }) -join ';'
+          Expand-Archive -Path (Get-ChildItem dist/*-windows-x86_64.zip).FullName -DestinationPath installed
+          $Setup = (Get-ChildItem dist/*-setup.exe).FullName
+          $SetupDir = "$PWD\installed-from-setup"
+          $Result = Start-Process $Setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$SetupDir`"" -Wait -PassThru
+          if ($Result.ExitCode -ne 0) { exit $Result.ExitCode }
+          & "$SetupDir\ffmpeg.exe" -version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           foreach ($Fixture in 'animated.webp', 'grid.heic') {
-            $Result = Start-Process installed/Coffee.exe -ArgumentList '--smoke-test', '--preload', "tests/fixtures/$Fixture" -Wait -PassThru -RedirectStandardOutput smoke.log
+            $Result = Start-Process "$SetupDir\Coffee.exe" -ArgumentList '--smoke-test', '--preload', "tests/fixtures/$Fixture" -Wait -PassThru -RedirectStandardOutput smoke.log
             Get-Content smoke.log
             if ($Result.ExitCode -ne 0) { exit $Result.ExitCode }
             if ($Fixture -eq 'grid.heic' -and -not (Select-String -Quiet -Path smoke.log -Pattern '128 × 96')) { exit 1 }
@@ -89,6 +107,7 @@ jobs:
           name: windows-x86_64
           path: dist/*
           if-no-files-found: error
+          compression-level: 0
 
   macos:
     runs-on: ${{ matrix.runner }}
