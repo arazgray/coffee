@@ -1,4 +1,4 @@
-name: Publish verified Coffee 1.14 packages
+name: Publish verified Coffee 1.15 packages
 
 on:
   workflow_dispatch:
@@ -9,11 +9,11 @@ permissions:
 
 env:
   GH_TOKEN: ${{ github.token }}
-  BUILD_RUN: "46846628844"
-  BUILD_SHA: db1b9d463a6521e04a64186245c3e9340ceaf9f3
-  BASE_SHA: 6c91f5c562dfb1bb5132d67de433d07db5d922d7
-  RELEASE_TAG: v1.14
-  VERSION: 1.14.0
+  BUILD_RUN: "46855754205"
+  BUILD_SHA: 7f16f06627d369a82dabb625224669cbcfbd83e4
+  BASE_SHA: db1b9d463a6521e04a64186245c3e9340ceaf9f3
+  RELEASE_TAG: v1.15
+  VERSION: 1.15.0
 
 jobs:
   upload:
@@ -41,7 +41,7 @@ jobs:
         uses: actions/download-artifact@v6
         with:
           github-token: ${{ github.token }}
-          run-id: 46846628844
+          run-id: ${{ env.BUILD_RUN }}
           path: release-input
       - name: Validate packages and generate checksums
         run: |
@@ -108,7 +108,7 @@ jobs:
           test "$remote" = "$BASE_SHA"$'\trefs/heads/main'
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git tag -a "$RELEASE_TAG" "$BUILD_SHA" -m 'Coffee 1.14'
+          git tag -a "$RELEASE_TAG" "$BUILD_SHA" -m "Coffee ${RELEASE_TAG#v}"
           git push --atomic origin "$BUILD_SHA:refs/heads/main" "refs/tags/$RELEASE_TAG"
           gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
           gh api "repos/$GITHUB_REPOSITORY/releases/latest" |
