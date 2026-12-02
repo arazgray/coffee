@@ -1,163 +1,115 @@
-name: Build Coffee packages
+name: Publish verified Coffee 1.14 packages
 
 on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  actions: read
+  contents: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  BUILD_RUN: "46846628844"
+  BUILD_SHA: db1b9d463a6521e04a64186245c3e9340ceaf9f3
+  BASE_SHA: 6c91f5c562dfb1bb5132d67de433d07db5d922d7
+  RELEASE_TAG: v1.14
+  VERSION: 1.14.0
 
 jobs:
-  linux:
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            arch: x86_64
-          - runner: ubuntu-24.04-arm
-            arch: aarch64
+  upload:
+    if: github.repository == 'arazgray/coffee'
+    runs-on: ubuntu-latest
+    timeout-minutes: 28
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked
-      - run: cargo build --locked --release
-      - run: sudo apt-get update && sudo apt-get install -y rpm
-      - run: sh packaging/linux.sh
-      - name: Test the Linux package on Ubuntu 26.04
+      - name: Wait for the five platform builds
         run: |
-          python3 tests/photo_formats.py target/photo-formats
-          docker run --rm -v "$PWD:/coffee:ro" ubuntu:26.04 sh -ec '
-            apt-get -qq update
-            DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends /coffee/dist/*.deb libheif-plugin-libde265
-            coffee --smoke-test --preload /coffee/tests/fixtures/animated.webp
-            output=$(coffee --smoke-test --preload /coffee/tests/fixtures/grid.heic)
-            printf "%s\n" "$output" | grep -F "128 × 96"
-            for file in /coffee/target/photo-formats/preview.*; do
-              output=$(coffee --smoke-test --preload "$file")
-              printf "%s\n" "$output" | grep -F "64 × 48"
-            done
-            svg=$(coffee --smoke-test /coffee/target/photo-formats/preview.svg)
-            printf "%s\n" "$svg" | grep -F "Format: png_pipe"
-          '
-      - uses: actions/upload-artifact@v6
+          if ! gh run watch "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --interval 30 --exit-status > build-status.txt; then
+            tail -80 build-status.txt
+            exit 1
+          fi
+          tail -80 build-status.txt
+      - name: Verify the build run and draft
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" |
+            jq -e --arg sha "$BUILD_SHA" '.head_sha == $sha and .conclusion == "success"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN/jobs" |
+            jq -e '.total_count == 5 and all(.jobs[]; .conclusion == "success")'
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json isDraft,targetCommitish |
+            jq -e --arg sha "$BUILD_SHA" '.isDraft and .targetCommitish == $sha'
+      - name: Download verified run artifacts
+        uses: actions/download-artifact@v6
         with:
-          name: linux-${{ matrix.arch }}
-          path: dist/*
-          if-no-files-found: error
-
-  windows:
-    runs-on: windows-2025
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked
-      - run: cargo build --locked --release
-      - uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          update: true
-          install: >-
-            python binutils mingw-w64-ucrt-x86_64-mpv
-            mingw-w64-ucrt-x86_64-libheif mingw-w64-ucrt-x86_64-ffmpeg
-      - name: Stage Coffee and its runtime
-        shell: msys2 {0}
+          github-token: ${{ github.token }}
+          run-id: 46846628844
+          path: release-input
+      - name: Validate packages and generate checksums
         run: |
-          mkdir -p staging dist
-          version="$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)"
-          cp target/release/coffee.exe staging/Coffee.exe
-          cp README.md LICENSE assets/LUCIDE-LICENSE staging/
-          /usr/bin/python3 packaging/windows-runtime.py "$MINGW_PREFIX" staging "dist/coffee-${version}-windows-x86_64-runtime-sources.zip"
-      - shell: pwsh
-        run: |
-          $Version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
-          Compress-Archive -Path staging/* -DestinationPath "dist/coffee-${Version}-windows-x86_64.zip"
-          choco install innosetup --yes --no-progress
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $ISCC = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe" | Select-Object -First 1
-          if (!$ISCC) { throw "Inno Setup compiler was not found" }
-          & $ISCC.FullName "/DAppVersion=$Version" "/O$PWD\dist" packaging/windows.iss
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Verify a standalone Windows installation
-        shell: pwsh
-        run: |
-          $env:MSYS2_ROOT = "$PWD\not-an-msys2-install"
-          $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notmatch '(?i)msys64|\\ucrt64\\' }) -join ';'
-          Expand-Archive -Path (Get-ChildItem dist/*-windows-x86_64.zip).FullName -DestinationPath installed
-          $Setup = (Get-ChildItem dist/*-setup.exe).FullName
-          $SetupDir = "$PWD\installed-from-setup"
-          $Result = Start-Process $Setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$SetupDir`"" -Wait -PassThru
-          if ($Result.ExitCode -ne 0) { exit $Result.ExitCode }
-          & "$SetupDir\ffmpeg.exe" -version
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          foreach ($Fixture in 'animated.webp', 'grid.heic') {
-            $Result = Start-Process "$SetupDir\Coffee.exe" -ArgumentList '--smoke-test', '--preload', "tests/fixtures/$Fixture" -Wait -PassThru -RedirectStandardOutput smoke.log
-            Get-Content smoke.log
-            if ($Result.ExitCode -ne 0) { exit $Result.ExitCode }
-            if ($Fixture -eq 'grid.heic' -and -not (Select-String -Quiet -Path smoke.log -Pattern '128 × 96')) { exit 1 }
+          mkdir assets
+          copy_asset() {
+            test -s "release-input/$1/$2"
+            ln "release-input/$1/$2" "assets/$2"
           }
-          python tests/photo_formats.py target/photo-formats
-          foreach ($File in Get-ChildItem target/photo-formats/preview.*) {
-            $Result = Start-Process installed/Coffee.exe -ArgumentList '--smoke-test', '--preload', "target/photo-formats/$($File.Name)" -Wait -PassThru -RedirectStandardOutput smoke.log
-            Get-Content smoke.log
-            if ($Result.ExitCode -ne 0 -or -not (Select-String -Quiet -Path smoke.log -Pattern '64 × 48')) { exit 1 }
-          }
-      - uses: actions/upload-artifact@v6
-        with:
-          name: windows-x86_64
-          path: dist/*
-          if-no-files-found: error
-          compression-level: 0
-
-  macos:
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            arch: arm64
-          - runner: macos-15-intel
-            arch: x86_64
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked
-      - run: cargo build --locked --release
-      - run: brew install mpv libheif
-      - run: sh packaging/macos.sh
-      - name: Decode media with Coffee.app
-        run: |
-          ditto -x -k dist/*.zip installed
-          codesign --verify --strict installed/Coffee.app
-          plist=installed/Coffee.app/Contents/Info.plist
-          test "$(plutil -extract LSEnvironment.MPVBUNDLE raw -o - "$plist")" = true
-          icon=$(plutil -extract CFBundleIconFile raw -o - "$plist")
-          test -s "installed/Coffee.app/Contents/Resources/$icon.icns"
-          installed/Coffee.app/Contents/MacOS/Coffee --smoke-test --preload tests/fixtures/animated.webp
-          output=$(installed/Coffee.app/Contents/MacOS/Coffee --smoke-test --preload tests/fixtures/grid.heic)
-          printf '%s\n' "$output" | grep -F '128 × 96'
-          python3 tests/photo_formats.py target/photo-formats
-          for file in target/photo-formats/preview.*; do
-            output=$(installed/Coffee.app/Contents/MacOS/Coffee --smoke-test --preload "$file")
-            printf '%s\n' "$output" | grep -F '64 × 48'
+          for arch in x86_64 aarch64; do
+            case "$arch" in x86_64) deb=amd64;; aarch64) deb=arm64;; esac
+            copy_asset "linux-$arch" "coffee-$VERSION-$deb.deb"
+            copy_asset "linux-$arch" "coffee-media-player-$VERSION-1.$arch.rpm"
+            copy_asset "linux-$arch" "coffee-$VERSION-linux-$arch.tar.gz"
+            test "$(dpkg-deb -f "assets/coffee-$VERSION-$deb.deb" Version)" = "$VERSION"
+            test "$(dpkg-deb -f "assets/coffee-$VERSION-$deb.deb" Architecture)" = "$deb"
+            tar -tzf "assets/coffee-$VERSION-linux-$arch.tar.gz" | grep -E '/bin/coffee$'
           done
-      - name: Verify macOS keyboard shortcuts
+          for arch in arm64 x86_64; do
+            copy_asset "macos-$arch" "coffee-$VERSION-macos-$arch.zip"
+            unzip -tq "assets/coffee-$VERSION-macos-$arch.zip"
+            unzip -Z1 "assets/coffee-$VERSION-macos-$arch.zip" | grep -Fx Coffee.app/Contents/MacOS/Coffee
+          done
+          win="coffee-$VERSION-windows-x86_64"
+          for suffix in .zip -setup.exe -runtime-sources.zip; do
+            copy_asset windows-x86_64 "$win$suffix"
+          done
+          file "assets/$win-setup.exe" | grep PE32
+          unzip -tq "assets/$win.zip"
+          unzip -tq "assets/$win-runtime-sources.zip"
+          contents="$(unzip -Z1 "assets/$win.zip")"
+          for member in Coffee.exe libmpv-2.dll ffmpeg.exe WINDOWS-RUNTIME.txt; do
+            grep -Fx "$member" <<<"$contents"
+          done
+          unzip -Z1 "assets/$win-runtime-sources.zip" | grep -E 'MSYS2-packages.txt|mingw-w64-(ffmpeg|mpv|libheif)-'
+          cd assets
+          LC_ALL=C sha256sum -- coffee-* > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - name: Upload packages to the draft release and verify them
         run: |
-          mpv="$(brew --prefix mpv)"
-          probe="$RUNNER_TEMP/coffee-keyboard-probe.dylib"
-          clang -fobjc-arc -dynamiclib -framework AppKit -I"$mpv/include" -L"$mpv/lib" \
-            -lmpv tests/macos-keyboard-probe.m -o "$probe"
-          python3 tests/macos-keyboard.py \
-            "$PWD/installed/Coffee.app/Contents/MacOS/Coffee" "$probe" "$mpv/lib/libmpv.2.dylib"
-      - name: Check Finder opens, separate photo windows, and the shared playback queue
-        run: |
-          mpv="$(brew --prefix mpv)"
-          probe="$RUNNER_TEMP/coffee-keyboard-probe.dylib"
-          python3 tests/desktop-open.py \
-            "$PWD/installed/Coffee.app/Contents/MacOS/Coffee" "$probe" "$mpv/lib/libmpv.2.dylib"
-      - uses: actions/upload-artifact@v6
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" assets/coffee-* assets/SHA256SUMS.txt
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,assets |
+            jq -e '.isDraft and (.assets | length == 12 and all(.[]; .size > 0 and .state == "uploaded"))'
+          id="$(gh api "repos/$GITHUB_REPOSITORY/releases" \
+            --jq ".[] | select(.draft and .tag_name == \"$RELEASE_TAG\") | .id")"
+          gh api "repos/$GITHUB_REPOSITORY/releases/$id/assets" > remote-assets.json
+          (cd assets && sha256sum -- coffee-* SHA256SUMS.txt) |
+            while read -r digest name; do
+              jq -e --arg name "$name" --arg digest "sha256:$digest" \
+                'any(.[]; .name == $name and .digest == $digest and .state == "uploaded")' \
+                remote-assets.json >/dev/null
+            done
+      - name: Check out the exact tested source
+        uses: actions/checkout@v6
         with:
-          name: macos-${{ matrix.arch }}
-          path: dist/*
-          if-no-files-found: error
+          ref: ${{ env.BUILD_SHA }}
+          fetch-depth: 2
+          path: tested
+      - name: Publish the verified release
+        working-directory: tested
+        run: |
+          test "$(git rev-parse HEAD)" = "$BUILD_SHA"
+          test "$(git rev-parse HEAD^)" = "$BASE_SHA"
+          remote="$(git ls-remote origin refs/heads/main "refs/tags/$RELEASE_TAG")"
+          test "$remote" = "$BASE_SHA"$'\trefs/heads/main'
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git tag -a "$RELEASE_TAG" "$BUILD_SHA" -m 'Coffee 1.14'
+          git push --atomic origin "$BUILD_SHA:refs/heads/main" "refs/tags/$RELEASE_TAG"
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" |
+            jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and (.draft | not) and (.assets | length == 12)'
