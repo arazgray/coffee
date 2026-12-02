@@ -248,11 +248,18 @@ unsafe fn to_value(node: &Node) -> Value {
 pub struct Engine {
     api: Api,
     handle: Handle,
-    image_source: RefCell<Option<tempfile::NamedTempFile>>,
-    image_error: RefCell<Option<String>>,
+    prepared_source: RefCell<Option<tempfile::NamedTempFile>>,
+    source_error: RefCell<Option<String>>,
+    midi: RefCell<Option<PendingMidi>>,
+    cancelled_source: Cell<bool>,
     cache: Option<crate::preload::Cache>,
     stream_slot: Box<crate::preload::StreamSlot>,
     photo_zoom: Cell<crate::state::PhotoZoom>,
+}
+
+struct PendingMidi {
+    hook: u64,
+    job: crate::midi::Job,
 }
 
 enum Output {
@@ -312,8 +319,10 @@ impl Engine {
         let mpv = Self {
             api,
             handle,
-            image_source: RefCell::new(None),
-            image_error: RefCell::new(None),
+            prepared_source: RefCell::new(None),
+            source_error: RefCell::new(None),
+            midi: RefCell::new(None),
+            cancelled_source: Cell::new(false),
             cache: (!matches!(output, Output::Soundtrack)).then(crate::preload::Cache::new),
             stream_slot: Box::default(),
             photo_zoom: Cell::default(),
@@ -422,6 +431,7 @@ impl Engine {
             return Err(mpv.api.error(code));
         }
         if matches!(output, Output::Soundtrack) {
+            mpv.add_hook(0, c"on_load")?;
             return Ok(mpv);
         }
         let stream = unsafe {
@@ -488,6 +498,16 @@ impl Engine {
     }
 
     fn run_command(&self, args: &[&str], asynchronous: bool) -> Result<(), String> {
+        let interrupt = match args.first().copied() {
+            Some("loadfile") => !matches!(args.get(2), Some(&("append" | "append-play"))),
+            Some("playlist-play-index" | "playlist-next" | "playlist-prev" | "stop" | "quit") => {
+                true
+            }
+            _ => false,
+        };
+        if interrupt {
+            self.cancel_midi();
+        }
         let strings = args
             .iter()
             .map(|x| CString::new(*x))
@@ -563,15 +583,6 @@ impl Engine {
         snapshot
     }
 
-    pub fn crossfade_bitmap(&self, shot: &Snapshot, pixels: &[u8], display: (i32, i32)) -> bool {
-        self.bitmap_overlay(
-            "1",
-            (shot.width, shot.height),
-            pixels,
-            (0, 0, display.0, display.1),
-        )
-    }
-
     pub fn bitmap_overlay(
         &self,
         id: &str,
@@ -637,6 +648,7 @@ impl Engine {
     }
 
     pub fn event(&self, seconds: f64) -> Option<Event> {
+        self.poll_midi();
         let ptr = unsafe { (self.api.wait_event)(self.handle, seconds) };
         let event = unsafe { ptr.as_ref()? };
         Some(match event.id {
@@ -645,12 +657,13 @@ impl Engine {
             6 => Event::Start(unsafe { *event.data.cast::<i64>().as_ref()? }),
             7 => {
                 let end = unsafe { event.data.cast::<EndFile>().as_ref()? };
-                let image_error = self.image_error.take();
+                let source_error = self.source_error.take();
+                let cancelled = self.cancelled_source.replace(false);
                 Event::End {
                     id: end.playlist_entry_id,
                     eof: end.reason == 0,
-                    error: (end.reason == 4)
-                        .then(|| image_error.unwrap_or_else(|| self.api.error(end.error))),
+                    error: (end.reason == 4 && !cancelled)
+                        .then(|| source_error.unwrap_or_else(|| self.api.error(end.error))),
                 }
             }
             8 => Event::Loaded,
@@ -687,27 +700,100 @@ impl Engine {
             22 if event.reply_userdata == PLAYLIST_OBSERVER => Event::PlaylistChanged,
             25 => {
                 let id = unsafe { event.data.cast::<Hook>().as_ref()?.id };
-                let result = if event.reply_userdata == UNLOAD_HOOK {
+                if event.reply_userdata == UNLOAD_HOOK {
                     // Read the outgoing item while the core is still holding
                     // its demuxer and exact playback position.
-                    Event::Unloading(self.playback_position())
+                    let result = Event::Unloading(self.playback_position());
+                    self.continue_hook(id);
+                    result
                 } else {
-                    self.prepare_image_source();
+                    self.prepare_source(id);
                     Event::Changed
-                };
-                unsafe { (self.api.hook_continue)(self.handle, id) };
-                result
+                }
             }
             _ => Event::Changed,
         })
     }
 
-    fn prepare_image_source(&self) {
-        self.image_source.replace(None);
-        self.image_error.replace(None);
+    fn continue_hook(&self, id: u64) {
+        unsafe { (self.api.hook_continue)(self.handle, id) };
+    }
+
+    fn cancel_midi(&self) {
+        let Some(pending) = self.midi.take() else {
+            return;
+        };
+        self.cancelled_source.set(true);
+        // Drop tells the rendering thread to stop and removes the receiver.
+        drop(pending.job);
+        let _ = self.set("stream-open-filename", "coffee-ram://cancelled-midi");
+        self.continue_hook(pending.hook);
+    }
+
+    fn poll_midi(&self) {
+        let result = self
+            .midi
+            .borrow()
+            .as_ref()
+            .and_then(|pending| pending.job.take_result());
+        if let Some(result) = result
+            && let Some(pending) = self.midi.take()
+        {
+            let result = result.and_then(|file| {
+                self.set("stream-open-filename", &file.path().to_string_lossy())?;
+                self.prepared_source.replace(Some(file));
+                Ok(())
+            });
+            if let Err(error) = result {
+                self.fail_midi(error);
+            }
+            self.continue_hook(pending.hook);
+        }
+    }
+
+    fn fail_midi(&self, error: String) {
+        let _ = self.set("stream-open-filename", "coffee-ram://unreadable-midi");
+        self.source_error.replace(Some(error));
+    }
+
+    fn prepare_source(&self, hook: u64) {
+        self.prepared_source.replace(None);
+        self.source_error.replace(None);
         self.stream_slot.clear();
         let source = self.get("stream-open-filename");
-        let Some(path) = source.as_str() else { return };
+        let Some(path) = source.as_str() else {
+            self.continue_hook(hook);
+            return;
+        };
+        if let Some(midi) = crate::midi::local_path(path) {
+            match crate::midi::Job::start(midi.to_owned()) {
+                Ok(job) => {
+                    self.midi.replace(Some(PendingMidi { hook, job }));
+                }
+                Err(error) => {
+                    self.fail_midi(error);
+                    self.continue_hook(hook);
+                }
+            }
+            return;
+        }
+        if (Path::new(path).is_absolute() || !path.contains("://"))
+            && Path::new(path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("sdp"))
+        {
+            // Session descriptions may describe RTP channels. Keep this
+            // file-local and permit only the transports they actually need.
+            let _ = self.set(
+                "file-local-options/demuxer-lavf-o",
+                "protocol_whitelist=udp,rtp",
+            );
+        }
+        self.prepare_image_source(path);
+        self.continue_hook(hook);
+    }
+
+    fn prepare_image_source(&self, path: &str) {
         if crate::state::image_path(path) && self.photo_zoom.get() != crate::state::PhotoZoom::Fit {
             let _ = self.apply_photo_zoom();
         }
@@ -733,7 +819,7 @@ impl Engine {
                     if preview.path().extension().is_some_and(|ext| ext == "apng") {
                         let _ = self.set("file-local-options/demuxer-lavf-o", "ignore_loop=0");
                     }
-                    self.image_source.replace(Some(preview));
+                    self.prepared_source.replace(Some(preview));
                 }
             }
             Ok(None) => {}
@@ -741,7 +827,7 @@ impl Engine {
                 // A failed SVG preview should not fall through to an
                 // optional decoder with different resource rules.
                 let _ = self.set("stream-open-filename", "coffee-ram://unreadable-svg");
-                self.image_error.replace(Some(error));
+                self.source_error.replace(Some(error));
             }
             Err(error) => eprintln!("{error}"),
         }
@@ -806,6 +892,7 @@ unsafe fn copy_snapshot(node: &Node) -> Option<Snapshot> {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.cancel_midi();
         unsafe { (self.api.destroy)(self.handle) };
     }
 }

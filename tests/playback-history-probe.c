@@ -28,5 +28,28 @@ int mpv_command(void *ctx, const char **args) {
             rename(staging, path);
         }
     }
-    return command(ctx, args);
+    int result = command(ctx, args);
+    const char *trace = getenv("COFFEE_TEST_PHOTO_TRANSITIONS");
+    if (result >= 0 && trace && args[1] && !strcmp(args[1], "1")) {
+        if (!strcmp(args[0], "overlay-add") && args[4][0] == '&') {
+            const unsigned char *pixels = (void *)strtoull(args[4] + 1, NULL, 10);
+            size_t w = strtoul(args[7], NULL, 10), h = strtoul(args[8], NULL, 10);
+            size_t stride = strtoul(args[9], NULL, 10);
+            const unsigned char *left = pixels + (h / 2) * stride + (w / 4) * 4;
+            const unsigned char *right = pixels + (h / 2) * stride + (3 * w / 4) * 4;
+            FILE *out = fopen(trace, "a");
+            if (out) {
+                fprintf(out, "%u %u %u %u %u %u\n",
+                        left[2], left[0], left[3], right[2], right[0], right[3]);
+                fclose(out);
+            }
+        } else if (!strcmp(args[0], "overlay-remove")) {
+            FILE *out = fopen(trace, "a");
+            if (out) {
+                fputs("done\n", out);
+                fclose(out);
+            }
+        }
+    }
+    return result;
 }

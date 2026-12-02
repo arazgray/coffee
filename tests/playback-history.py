@@ -144,18 +144,90 @@ class Player:
              f"Resume did not seek to {seconds} and play")
 
 
+def check_slideshow(player, root, trace):
+    trace.unlink(missing_ok=True)
+    photos = root / "slides"
+    photos.mkdir()
+    red, blue = photos / "01.png", photos / "02.png"
+    for color, path in [("red", red), ("blue", blue)]:
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color={color}:s=640x360",
+                        "-frames:v", "1", "-threads", "1", path], check=True)
+
+    def source(app, path):
+        return app.get("path") == str(path) and app.get("video-params")
+
+    def frames():
+        return trace.read_text().splitlines() if trace.exists() else []
+
+    def finished():
+        lines = frames()
+        return lines and lines[-1] == "done" and lines.count("done")
+
+    with player(red, wait_for_media=False) as app:
+        wait(lambda: source(app, red), "Photo did not open")
+        app.click("Slideshow")
+        wait(lambda: app.label("Transition: Fade") and app.label("Time per photo: 5 seconds"),
+             "The slideshow did not show its defaults")
+        app.click("Play")
+        wait(lambda: app.get("fullscreen"), "Slideshow did not enter fullscreen")
+        app.call("keypress", "RIGHT")
+        wait(lambda: source(app, blue) and finished(), "Fade did not finish")
+        assert any(0 < int(line.split()[2]) < 255 for line in frames() if line != "done"), frames()
+        app.call("keypress", "ESC")
+        wait(lambda: not app.get("fullscreen"), "Escape did not stop the slideshow")
+        app.call("keypress", "LEFT")
+        wait(lambda: source(app, red), "Could not go back to the first photo")
+        trace.unlink()
+
+        app.click("Slideshow")
+        app.click("Transition: Fade")
+        app.click("Slide")
+        app.click("Time per photo: 5 seconds")
+        app.click("1 second")
+        app.click("Play")
+        start = time.monotonic()
+        wait(lambda: source(app, blue), "Slideshow did not advance with the 1-second preset", timeout=2.5)
+        assert time.monotonic() - start >= .85, "The first photo advanced early"
+        wait(lambda: finished() == 1, "Slide did not finish")
+        held_from = time.monotonic()
+        samples = [list(map(int, line.split())) for line in frames() if line != "done"]
+        assert any(r1 > 200 and b1 < 20 and r2 < 20 and b2 > 200 and a1 == a2 == 255
+                   for r1, b1, a1, r2, b2, a2 in samples), samples
+        wait(lambda: source(app, red), "Slideshow did not loop", timeout=2.5)
+        assert time.monotonic() - held_from >= .85, "The dwell time included the animation"
+        app.call("keypress", "ESC")
+        wait(lambda: not app.get("fullscreen"), "Escape did not stop Slide")
+
+    trace.unlink(missing_ok=True)
+    with player(red, wait_for_media=False) as app:
+        app.click("Slideshow")
+        wait(lambda: app.label("Transition: Slide") and app.label("Time per photo: 1 second"),
+             "The slideshow did not remember its settings")
+        app.click("Transition: Slide")
+        app.click("None")
+        app.click("Time per photo: 1 second")
+        app.click("3 seconds")
+        app.click("Play")
+        start = time.monotonic()
+        wait(lambda: source(app, blue), "Slideshow did not advance with the 3-second preset", timeout=4.4)
+        assert time.monotonic() - start >= 2.85, "The 3-second preset advanced early"
+        assert not frames(), "The None transition drew an animation"
+    print("Verified Fade, Slide and None, 1- and 3-second photo timing, looping, and saved settings.")
+
+
 def main(executable, probe):
     # libmpv IPC needs a short pathname, independently of the workspace path.
     with tempfile.TemporaryDirectory(prefix="coffee-history-") as name:
         root = Path(name)
-        ipc, overlay = root / "mpv.sock", root / "overlay"
+        ipc, overlay, trace = root / "mpv.sock", root / "overlay", root / "transitions"
         state = root / "state"
         saved = state / "coffee" / "playback-history.json"
         config = {"XDG_RUNTIME_DIR": name, "XDG_STATE_HOME": str(state),
                    "COFFEE_NO_UPDATE_CHECK": "1",
                    "XDG_CONFIG_HOME": str(root / "config"), "COFFEE_LIBMPV": probe,
                    "XDG_CACHE_HOME": str(root / "cache"),
-                   "COFFEE_TEST_IPC": str(ipc), "COFFEE_TEST_OSD": str(overlay)}
+                   "COFFEE_TEST_IPC": str(ipc), "COFFEE_TEST_OSD": str(overlay),
+                   "COFFEE_TEST_PHOTO_TRANSITIONS": str(trace)}
         a, b, c, remember, recover = (root / entry for entry in
                                       ("Local clip.mp4", "remote.mp4", "next.mp4", "Remember.mp4", "recover.mp4"))
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=320x180:r=30:d=30",
@@ -403,6 +475,28 @@ def main(executable, probe):
                 assert list((root / "cache" / "coffee" / "prepared").glob("v2-*.mp4"))
                 assert not (root / "next-coffee.mp4").exists()
             print("Verified connection recovery, loading cancellation, missing queue entries, and the Smooth Playback cache.")
+
+            midi = root / "Notes.mid"
+            midi.write_bytes(bytes.fromhex(
+                "4d546864 00000006 0000 0001 0060 4d54726b 0000000f "
+                "00c000 00903c64 60803c00 00ff2f00"
+            ))
+            pls = root / "playlist.pls"
+            pls.write_text("[playlist]\nFile2=next.mp4\nFile1=Notes.mid\nNumberOfEntries=2\nVersion=2\n")
+            xspf = root / "playlist.xspf"
+            xspf.write_text("""<playlist version="1" xmlns="http://xspf.org/ns/0/"><trackList>
+              <track><location>Notes.mid</location></track>
+              <track><location>next.mp4</location></track>
+              </trackList></playlist>""")
+            for document in [pls, xspf]:
+                with player(locate=document) as app:
+                    app.call("keypress", "l")
+                    app.click("Load")
+                    wait(lambda: app.get("path") == str(midi) and app.get("audio-codec-name") == "pcm_s16le",
+                         f"{document.suffix} did not open the MIDI file as playable audio")
+                    assert [entry["filename"] for entry in app.get("playlist")] == [str(midi), str(c)]
+            print("Verified PLS and XSPF imports in the playlist UI, including a queued Standard MIDI file.")
+            check_slideshow(player, root, trace)
         finally:
             server.shutdown()
             server.server_close()

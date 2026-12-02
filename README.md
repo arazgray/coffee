@@ -20,15 +20,15 @@
 
 ## Download
 
-**Coffee 1.14** · [Latest release](https://github.com/arazgray/coffee/releases/latest) · [SHA-256 checksums](https://github.com/arazgray/coffee/releases/download/v1.14/SHA256SUMS.txt)
+**Coffee 1.15** · [Latest release](https://github.com/arazgray/coffee/releases/latest) · [SHA-256 checksums](https://github.com/arazgray/coffee/releases/download/v1.15/SHA256SUMS.txt)
 
 | OS | Architecture |
 | --- | --- |
-| Linux — Ubuntu, Kubuntu, Debian (`.deb`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.14/coffee-1.14.0-amd64.deb) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.14/coffee-1.14.0-arm64.deb) |
-| Linux — Fedora (`.rpm`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.14/coffee-media-player-1.14.0-1.x86_64.rpm) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.14/coffee-media-player-1.14.0-1.aarch64.rpm) |
-| Linux — Arch and other distributions (`.tar.gz`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.14/coffee-1.14.0-linux-x86_64.tar.gz) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.14/coffee-1.14.0-linux-aarch64.tar.gz) |
-| macOS (`.zip`) | [Apple Silicon (ARM64)](https://github.com/arazgray/coffee/releases/download/v1.14/coffee-1.14.0-macos-arm64.zip) · [Intel (x86-64)](https://github.com/arazgray/coffee/releases/download/v1.14/coffee-1.14.0-macos-x86_64.zip) |
-| Windows x64 | [Setup (.exe)](https://github.com/arazgray/coffee/releases/download/v1.14/coffee-1.14.0-windows-x86_64-setup.exe) · [Portable (.zip)](https://github.com/arazgray/coffee/releases/download/v1.14/coffee-1.14.0-windows-x86_64.zip) · [Runtime sources](https://github.com/arazgray/coffee/releases/download/v1.14/coffee-1.14.0-windows-x86_64-runtime-sources.zip) |
+| Linux — Ubuntu, Kubuntu, Debian (`.deb`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.15/coffee-1.15.0-amd64.deb) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.15/coffee-1.15.0-arm64.deb) |
+| Linux — Fedora (`.rpm`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.15/coffee-media-player-1.15.0-1.x86_64.rpm) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.15/coffee-media-player-1.15.0-1.aarch64.rpm) |
+| Linux — Arch and other distributions (`.tar.gz`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.15/coffee-1.15.0-linux-x86_64.tar.gz) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.15/coffee-1.15.0-linux-aarch64.tar.gz) |
+| macOS (`.zip`) | [Apple Silicon (ARM64)](https://github.com/arazgray/coffee/releases/download/v1.15/coffee-1.15.0-macos-arm64.zip) · [Intel (x86-64)](https://github.com/arazgray/coffee/releases/download/v1.15/coffee-1.15.0-macos-x86_64.zip) |
+| Windows x64 | [Setup (.exe)](https://github.com/arazgray/coffee/releases/download/v1.15/coffee-1.15.0-windows-x86_64-setup.exe) · [Portable (.zip)](https://github.com/arazgray/coffee/releases/download/v1.15/coffee-1.15.0-windows-x86_64.zip) · [Runtime sources](https://github.com/arazgray/coffee/releases/download/v1.15/coffee-1.15.0-windows-x86_64-runtime-sources.zip) |
 
 ## Install
 
@@ -63,11 +63,11 @@ Linux `.deb` and `.rpm` installs use the system package manager and may ask for 
 - With the player focused, use **Space** or **K** to play or pause, the **arrow keys** to seek or adjust volume, and **F** or **Enter** for fullscreen. Press **P** for playback settings. **Tab** and **Shift+Tab** focus controls, **↑/↓** choose menu items, and **Enter** activates the focused action. Compact windows keep the main controls visible and put extra actions under **More**. On macOS, **Command+O** opens files.
 - Open a photo to browse nearby images with **Previous** and **Next**. Photos switch without a fade or hiding the controls. Coffee preloads five photos on each side and their Live clips in the background, prioritizing the current Live clip. The RAM cache is bounded at 256 MiB (128 MiB per file); uncached files still open normally.
 - A same-named `.MOV` companion adds a **Live** badge. Click it to play the clip and automatically return to the still without adding a playlist item. Live Photo transitions blend directly into the next frame over 150 ms.
-- **Slideshow**, beside **Live** in the playback area, opens a dropdown with optional music and a **Play** button. Play enters fullscreen and crossfades to the next photo every five seconds, looping through the folder. Move the mouse to reveal the hidden controls, or press **Esc** to stop the slideshow and its music.
+- In Photo mode, open **Slideshow** to choose **Fade**, **Slide**, or **None** and set **Time per photo** (1, 2, 3, 5, 10, 15, 30, or 60 seconds). Coffee remembers both settings; the defaults are Fade and 5 seconds. Add music if you like, then choose **Play** to loop through the folder in fullscreen. Move the mouse to show the controls, or press **Esc** to stop.
 - The photo bar has **Fit** (show the entire image), **Fill** (crop to fill the window), and **100%** (one image pixel per display pixel). Drag across the photo to pan along any cropped axis. The selected zoom carries over to the next photo.
-- **Open Streams** uses the player's own dark URL dialog. It accepts HLS, DASH, and direct HTTP(S) URLs. Paste with **Ctrl+V** (or **Command+V** where supported), or click a URL under **Recently streamed**, then choose **Open stream**. Changing the HLS bitrate cap reloads the stream and returns to the same position for seekable on-demand playback.
+- **Open Streams** accepts HTTP(S), HLS, DASH, RTSP and RTSPS feeds, and raw RTP or UDP. Paste with **Ctrl+V** (or **Command+V** where supported), or click a URL under **Recently streamed**, then choose **Open stream**. Changing the HLS bitrate cap reloads the stream and returns to the same position for seekable on-demand playback.
 - The **Subtitles** panel has an **LTR | RTL** switch for text captions. Select the active direction again to return to the track’s default rendering. Forced direction uses plain text with the same subtitle font, size, and outline; it does not alter image-based subtitles. Use **Font** to search installed system fonts and choose one for text subtitles, or select **System default** to reset. Coffee remembers your choice. The **Encoding** dropdown can reload an external text track with UTF-8, Windows-1256 (Arabic), or another common encoding. Subtitles move above the playback bar when it appears.
-- The playlist supports `.coffee.json` and older `.kahve.json` files, plus `.m3u`/`.m3u8` import. Playlists refer to local paths and URLs; they don't copy media.
+- **Playlist → Load** imports `.m3u`, `.m3u8`, `.xspf`, and `.pls`, plus native `.coffee.json` and older `.kahve.json` playlists. Relative paths resolve against the playlist's location. Playlists refer to paths and URLs; they don't copy media.
 - Double-click a photo or video to toggle fullscreen. Double-click open space on either control bar to maximize or restore. Right-click for playback actions and the current item's containing folder or playlist entry.
 - The player and stream dialog are always dark. On KDE Plasma 6, Coffee adds a dark window-frame rule scoped to `coffee`. Other Linux compositors may control their own decorations. Coffee requests a dark frame on Windows and macOS.
 
@@ -97,7 +97,7 @@ Coffee uses the demuxers and decoders in its installed libmpv/FFmpeg build. The 
 
 **Video codecs:** H.264/AVC, H.265/HEVC, AV1, VP9, VP8, VP6, MPEG-1 Video, MPEG-2 Video, MPEG-4 Part 2 (including DivX/Xvid), H.261, H.263, Theora, VC-1, WMV7/8/9, Sorenson, RealVideo, Motion JPEG, DV, Apple ProRes, DNxHD/DNxHR, FFV1, CineForm, HuffYUV, UT Video, Hap, and raw/uncompressed video. Newer or optional decoders such as H.266/VVC depend on the bundled FFmpeg version and build options.
 
-**Streams:** HLS (`.m3u8`), MPEG-DASH (`.mpd`), and direct HTTP(S) media URLs.
+**Streams:** HLS (`.m3u8`), MPEG-DASH (`.mpd`), and direct HTTP(S) media; RTSP/RTSPS camera URLs; and raw `rtp://` or `udp://` unicast and multicast. Examples: `rtsp://camera.local/live` and `udp://239.10.10.10:1234`. VLC-style `udp://@239.10.10.10:1234` also works. Use **Open Files** for a local `.sdp` session description when the RTP payload needs codec or channel details.
 
 ### Photos
 
@@ -122,6 +122,9 @@ Full-resolution tiled HEIC/HEIF (common on iPhones) uses libheif with an HEVC de
 | Windows Media Audio | `.wma`, `.asf` |
 | Dolby Digital / Digital Plus, DTS, and AMR | `.ac3`, `.eac3`, `.dts`, `.amr` |
 | Matroska Audio | `.mka` |
+| Standard MIDI (formats 0 and 1) | `.mid`, `.midi` |
+
+Coffee renders local MIDI files using a built-in, synthesized General MIDI sound bank. Set `COFFEE_SOUNDFONT` to an `.sf2` file to use different instruments. MIDI uses the regular queue and seek controls; rendering is limited to 30 minutes per file. The built-in bank uses original waveforms generated by `tools/make-midi-soundfont.py`.
 
 Many of the same audio codecs also play as tracks inside video containers, including AAC, AC-3, E-AC-3, DTS, TrueHD, FLAC, Opus, Vorbis, and PCM. Audio passthrough and multi-channel output depend on the audio hardware and system configuration.
 

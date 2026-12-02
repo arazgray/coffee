@@ -37,6 +37,7 @@ cat > "$app/Info.plist" <<EOF
             <key>LSItemContentTypes</key>
             <array>
                 <string>public.audio</string>
+                <string>public.midi-audio</string>
                 <string>public.movie</string>
                 <string>public.video</string>
                 <string>public.image</string>

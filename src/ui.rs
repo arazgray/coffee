@@ -4,6 +4,7 @@ use crate::{
     history::Bookmark,
     prepare::{Method, Status},
     scale::{PERCENT, pixels},
+    slideshow::{self, Transition},
     state::{
         Chapter, DelayTrack, Hdr, Kind, Media, PhotoZoom, RenderMode, Step, SyncDelay,
         display_name, is_stream, time,
@@ -34,6 +35,8 @@ pub enum Menu {
     HistoryItem,
     Chapters,
     Slideshow,
+    SlideshowTransition,
+    SlideshowTime,
     Prepare,
     Context,
     Playlist,
@@ -47,6 +50,15 @@ pub enum Menu {
     Info,
     About,
     Shortcuts,
+}
+
+impl Menu {
+    pub fn is_slideshow(self) -> bool {
+        matches!(
+            self,
+            Self::Slideshow | Self::SlideshowTransition | Self::SlideshowTime
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -97,6 +109,8 @@ pub enum Action {
     PhotoZoom(PhotoZoom),
     SlideshowMusic,
     ClearSlideshowMusic,
+    SlideshowTransition(Transition),
+    SlideshowTime(u16),
     StartSlideshow,
     StopSlideshow,
     Skip(i32),
@@ -642,6 +656,7 @@ pub struct View<'a> {
     pub font_query: &'a str,
     pub photo_zoom: PhotoZoom,
     pub slideshow_playing: bool,
+    pub slideshow_settings: slideshow::Settings,
     pub slideshow_music: Option<&'a str>,
     pub picking_music: bool,
     pub stream: Option<StreamView<'a>>,
@@ -1224,7 +1239,10 @@ fn photo_actions(f: &mut Frame, v: View<'_>) {
                 (!compact && !v.slideshow_playing).then_some("ChevronDown"),
             ),
             v,
-            (v.slideshow_playing || v.menu == Some(Menu::Slideshow), true),
+            (
+                v.slideshow_playing || v.menu.is_some_and(Menu::is_slideshow),
+                true,
+            ),
             if v.slideshow_playing {
                 Action::StopSlideshow
             } else {
@@ -1555,9 +1573,9 @@ fn stream_panel(f: &mut Frame, v: View<'_>, stream: StreamView<'_>) {
             false,
             &shorten(
                 if stream.invalid {
-                    "Enter a valid HTTP or HTTPS URL."
+                    "Enter an HTTP(S), RTSP(S), RTP, or UDP URL."
                 } else {
-                    "HLS, DASH, or a direct HTTP(S) media URL."
+                    "HTTP(S), HLS, DASH, RTSP(S), RTP, and UDP."
                 },
                 ((width - 28) / 7).max(1) as usize,
             ),
@@ -2209,10 +2227,14 @@ fn stepper_buttons(f: &mut Frame, v: View<'_>, row: Rect, control: Stepper) {
     );
 }
 
+fn seconds_label(seconds: u16) -> String {
+    format!("{seconds} second{}", if seconds == 1 { "" } else { "s" })
+}
+
 fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
     let width = match menu {
         Menu::Open => (v.w - OPEN_LEFT - 10).min(pixels(212)),
-        Menu::Slideshow => (v.w - 20).min(pixels(247)),
+        menu if menu.is_slideshow() => (v.w - 20).min(pixels(247)),
         Menu::Context => (v.w - 16).min(pixels(200)),
         Menu::Playback => (v.w - pixels(20)).min(pixels(PLAYBACK_WIDTH)),
         _ => (v.w - pixels(20)).min(pixels(390)),
@@ -2326,7 +2348,19 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
             "CHAPTERS"
         }
         Menu::Slideshow => {
-            rows.push(note("5 seconds per photo · loops"));
+            rows.extend([
+                row(
+                    format!("Transition: {}", v.slideshow_settings.transition.label()),
+                    Action::Menu(Menu::SlideshowTransition),
+                ),
+                row(
+                    format!(
+                        "Time per photo: {}",
+                        seconds_label(v.slideshow_settings.seconds)
+                    ),
+                    Action::Menu(Menu::SlideshowTime),
+                ),
+            ]);
             rows.push(note(v.slideshow_music.map_or_else(
                 || "No music selected".to_owned(),
                 |path| display_name(path),
@@ -2340,6 +2374,26 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
                 rows.push(row("Remove music", Action::ClearSlideshowMusic));
             }
             "SLIDESHOW"
+        }
+        Menu::SlideshowTransition => {
+            rows.extend(Transition::ALL.map(|transition| {
+                selected(
+                    transition.label(),
+                    Action::SlideshowTransition(transition),
+                    v.slideshow_settings.transition == transition,
+                )
+            }));
+            "TRANSITION"
+        }
+        Menu::SlideshowTime => {
+            rows.extend(slideshow::TIMES.map(|seconds| {
+                selected(
+                    seconds_label(seconds),
+                    Action::SlideshowTime(seconds),
+                    v.slideshow_settings.seconds == seconds,
+                )
+            }));
+            "TIME PER PHOTO"
         }
         Menu::Context => {
             let playback = if v.paused { "Play" } else { "Pause" };
@@ -2631,7 +2685,9 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
     });
     let available = match menu {
         Menu::Context => v.h - 16 - header - footer,
-        Menu::Slideshow => v.h - bottom_height(v) - slideshow_anchor(v).y - 36 - header - footer,
+        menu if menu.is_slideshow() => {
+            v.h - bottom_height(v) - slideshow_anchor(v).y - 36 - header - footer
+        }
         _ => v.h - bottom_height(v) - 48 - header - pixels(6) - footer,
     };
     let max_rows = (available / row_height).clamp(1, 12) as usize;
@@ -2642,7 +2698,7 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
     let height = (end - scroll) as i32 * row_height + header + footer;
     let (x, y) = match menu {
         Menu::Open => (OPEN_LEFT, 48),
-        Menu::Slideshow => {
+        menu if menu.is_slideshow() => {
             let anchor = slideshow_anchor(v);
             (
                 (anchor.x + anchor.w - width).clamp(9, v.w - width - 9),
@@ -3106,9 +3162,42 @@ mod tests {
         let frame = draw(v);
         assert!(frame.hits.iter().any(|(_, a)| *a == Action::SlideshowMusic));
         assert!(frame.hits.iter().any(|(_, a)| *a == Action::StartSlideshow));
+        for menu in [Menu::SlideshowTransition, Menu::SlideshowTime] {
+            assert!(frame.hits.iter().any(|(_, a)| *a == Action::Menu(menu)));
+        }
         v.picking_music = true;
         let frame = draw(v);
         assert!(!frame.hits.iter().any(|(_, a)| *a == Action::StartSlideshow));
+    }
+
+    #[test]
+    fn slideshow_submenus_expose_transition_and_time_choices() {
+        let media = Media {
+            kind: Kind::Image,
+            ..Default::default()
+        };
+        let mut v = video(&media);
+        v.photo_position = Some((0, 2));
+        v.menu = Some(Menu::SlideshowTransition);
+        let frame = draw(v);
+        for transition in Transition::ALL {
+            assert!(
+                frame
+                    .hits
+                    .iter()
+                    .any(|(_, action)| *action == Action::SlideshowTransition(transition))
+            );
+        }
+        v.menu = Some(Menu::SlideshowTime);
+        let frame = draw(v);
+        for seconds in slideshow::TIMES {
+            assert!(
+                frame
+                    .hits
+                    .iter()
+                    .any(|(_, action)| *action == Action::SlideshowTime(seconds))
+            );
+        }
     }
 
     #[test]
@@ -3166,6 +3255,7 @@ mod tests {
             font_query: "",
             photo_zoom: PhotoZoom::Fit,
             slideshow_playing: false,
+            slideshow_settings: slideshow::Settings::default(),
             slideshow_music: None,
             picking_music: false,
             stream: None,

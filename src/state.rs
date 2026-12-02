@@ -193,7 +193,7 @@ pub fn image_path(path: &str) -> bool {
 }
 
 pub fn is_stream(path: &str) -> bool {
-    path.starts_with("http://") || path.starts_with("https://")
+    crate::library::stream_scheme(path).is_some()
 }
 
 pub fn display_name(path: &str) -> String {

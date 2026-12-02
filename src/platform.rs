@@ -4,8 +4,8 @@ use std::{
     process::Command,
 };
 
-const VIDEO_EXTENSIONS: &str = "mp4 m4v mkv webm mov qt avi mpeg mpg m1v m2v m2t m2ts mts ts ogv wmv asf flv f4v vob 3gp 3g2 mxf dv rm rmvb nut";
-const AUDIO_EXTENSIONS: &str = "mp3 mp2 flac wav wave m4a m4b opus aac ogg oga wma aiff aif aifc alac ac3 eac3 dts ape mka adts wv tta caf au amr";
+const VIDEO_EXTENSIONS: &str = "mp4 m4v mkv webm mov qt avi mpeg mpg m1v m2v m2t m2ts mts ts ogv wmv asf flv f4v vob 3gp 3g2 mxf dv rm rmvb nut sdp";
+const AUDIO_EXTENSIONS: &str = "mp3 mp2 flac wav wave m4a m4b opus aac ogg oga wma aiff aif aifc alac ac3 eac3 dts ape mka adts wv tta caf au amr mid midi";
 
 fn media_extensions() -> impl Iterator<Item = &'static str> {
     [
@@ -24,7 +24,7 @@ fn picker_filter(picker: crate::Picker) -> (&'static str, Vec<&'static str>) {
         SlideshowMusic => ("Audio files", AUDIO_EXTENSIONS.split_whitespace().collect()),
         Subtitles => ("Subtitle files", vec!["srt", "vtt", "ass", "ssa", "sub"]),
         Save => ("Coffee playlists", vec!["json"]),
-        Load => ("Playlists", vec!["json", "m3u", "m3u8"]),
+        Load => ("Playlists", vec!["json", "m3u", "m3u8", "xspf", "pls"]),
     }
 }
 

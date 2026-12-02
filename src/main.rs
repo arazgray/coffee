@@ -1,6 +1,5 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-mod crossfade;
 mod engine;
 mod fonts;
 mod gpu;
@@ -9,23 +8,27 @@ mod history;
 mod image_source;
 mod launch;
 mod library;
+mod midi;
+mod photo_transition;
 mod photos;
 mod platform;
 mod preload;
 mod prepare;
 mod scale;
 mod seek_preview;
+mod slideshow;
 mod state;
 mod subtitles;
 mod ui;
 mod updates;
 
-use crossfade::Crossfade;
 use engine::{Engine, Event, PlaybackPosition, PointerEvent};
 use gpu::{DecodeChoice, Devices};
 use history::{History, Watch};
 use launch::{Mode as OpenMode, Request as OpenRequest};
+use photo_transition::PhotoTransition;
 use photos::{PanBounds, PhotoFolder};
+use slideshow::Transition;
 use state::{
     Chapter, DelayTrack, Hdr, Kind, Media, PhotoZoom, RenderMode, Step, SyncDelay, display_name,
     image_path, is_stream,
@@ -154,11 +157,11 @@ struct LivePreview {
     clip_id: i64,
 }
 
-const SLIDE_INTERVAL: Duration = Duration::from_secs(5);
 const SLIDE_CONTROLS_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct Slideshow {
-    next: Instant,
+    // None while waiting for a new photo's first frame and transition.
+    next: Option<Instant>,
     music: Option<Engine>,
     reveal_after: Instant,
     controls_until: Option<Instant>,
@@ -183,8 +186,8 @@ struct StreamInput {
 impl StreamInput {
     fn open(recent: &[String]) -> Self {
         Self {
-            text: "https://".into(),
-            cursor: 8,
+            text: String::new(),
+            cursor: 0,
             all: false,
             invalid: false,
             recent: recent.to_vec(),
@@ -400,7 +403,7 @@ struct App {
     last_volume: f64,
     picker: bool,
     recent: PathBuf,
-    fade: Option<Crossfade>,
+    photo_transition: Option<PhotoTransition>,
     active_file: Option<i64>,
     opening: Option<Opening>,
     cancelled_open: Option<i64>,
@@ -418,6 +421,7 @@ struct App {
     photo_switch: Option<(i64, usize)>,
     zoom: PhotoZoom,
     slideshow: Option<Slideshow>,
+    slideshow_settings: slideshow::Settings,
     slideshow_music: Option<String>,
     photos: Option<PhotoFolder>,
     live: Option<LivePreview>,
@@ -507,12 +511,10 @@ impl App {
         let Some(stream) = &mut self.stream else {
             return Ok(());
         };
-        let url = stream.text.trim();
-        if !is_stream(url) || library::normalize(url).is_none() {
+        let Some(url) = library::normalize_stream(stream.text.trim()) else {
             stream.invalid = true;
             return Ok(());
-        }
-        let url = url.to_owned();
+        };
         self.stream_dialog(true)?;
         self.open_files([url], OpenMode::Play);
         Ok(())
@@ -1459,7 +1461,8 @@ impl App {
         let now = Instant::now();
         self.controls.hide_now(now);
         self.slideshow = Some(Slideshow {
-            next: now + SLIDE_INTERVAL,
+            next: (self.photo_switch.is_none() && self.photo_transition.is_none())
+                .then(|| now + self.slideshow_settings.interval()),
             music,
             // Fullscreen can move the reported pointer without user input.
             reveal_after: now + Duration::from_millis(400),
@@ -1470,9 +1473,32 @@ impl App {
 
     fn stop_slideshow(&mut self) {
         if self.slideshow.take().is_some() {
+            self.clear_photo_transition();
             self.menu = None;
             let _ = self.mpv.set("fullscreen", "no");
         }
+    }
+
+    fn slide_visible(&mut self, now: Instant) {
+        if let Some(slideshow) = &mut self.slideshow
+            && self.photo_switch.is_none()
+            && self.media.kind == Kind::Image
+        {
+            slideshow
+                .next
+                .get_or_insert(now + self.slideshow_settings.interval());
+        }
+    }
+
+    fn update_slideshow_settings(&mut self, settings: slideshow::Settings) -> Result<(), String> {
+        self.panel(Menu::Slideshow);
+        if self.slideshow_settings == settings {
+            return Ok(());
+        }
+        self.slideshow_settings = settings;
+        settings
+            .save()
+            .map_err(|error| format!("Couldn’t save slideshow settings: {error}"))
     }
 
     fn audio_controls(&self) -> &Engine {
@@ -1513,17 +1539,19 @@ impl App {
         if self.photo_switch.is_some()
             || self.photo_drag.is_some()
             || self.live.is_some()
-            || Instant::now() < slideshow.next
+            || self.photo_transition.is_some()
+            || slideshow.next.is_none_or(|next| Instant::now() < next)
         {
             return;
         }
-        slideshow.next = Instant::now() + SLIDE_INTERVAL;
         if let Some(path) = self.photos.as_ref().and_then(PhotoFolder::next_slide) {
             let path = path.to_string_lossy().into_owned();
             if let Err(error) = self.select_photo(path) {
                 self.stop_slideshow();
                 self.note(error);
             }
+        } else {
+            slideshow.next = Some(Instant::now() + self.slideshow_settings.interval());
         }
     }
 
@@ -1557,7 +1585,7 @@ impl App {
             .get(index)
             .ok_or("Could not queue the Live Photo clip")?;
         self.live = Some(LivePreview { photo_id, clip_id });
-        let result = self.crossfade_to(index, clip_id);
+        let result = self.animate_photo_change(index, clip_id, Transition::Fade);
         if result.is_err() {
             self.finish_live(false);
         }
@@ -1571,7 +1599,7 @@ impl App {
         let queue = QueueSnapshot::read(&self.mpv);
         if resume_photo && let Some(index) = queue.ids.iter().position(|id| *id == preview.photo_id)
         {
-            let _ = self.crossfade_to(index, preview.photo_id);
+            let _ = self.animate_photo_change(index, preview.photo_id, Transition::Fade);
         }
         if let Some(index) = queue.ids.iter().position(|id| *id == preview.clip_id) {
             let _ = self.mpv.command(&["playlist-remove", &index.to_string()]);
@@ -1598,10 +1626,11 @@ impl App {
         }
         if self.slideshow.is_some()
             && let Some((id, _)) = pending
+            && self.slideshow_settings.transition != Transition::None
         {
-            self.crossfade_to(index, id)?;
+            self.animate_photo_change(index, id, self.slideshow_settings.transition)?;
         } else {
-            self.clear_crossfade();
+            self.clear_photo_transition();
             self.mpv
                 .command(&["playlist-play-index", &index.to_string()])?;
             if self.timing.paused {
@@ -1615,28 +1644,39 @@ impl App {
             }
         }
         self.photo_switch = pending;
+        if let Some(slideshow) = &mut self.slideshow
+            && pending.is_some()
+        {
+            slideshow.next = None;
+        }
         Ok(())
     }
 
-    fn crossfade_to(&mut self, index: usize, id: i64) -> Result<(), String> {
+    fn animate_photo_change(
+        &mut self,
+        index: usize,
+        id: i64,
+        style: Transition,
+    ) -> Result<(), String> {
         let display = self.timing.dimensions;
-        self.fade = Crossfade::begin(&self.mpv, id, display, self.fade.take());
-        if self.fade.is_none() {
-            let _ = self.mpv.command(&["overlay-remove", "1"]);
+        self.photo_transition =
+            PhotoTransition::begin(&self.mpv, id, display, style, self.photo_transition.take());
+        if self.photo_transition.is_none() {
+            PhotoTransition::clear(&self.mpv);
         }
         if let Err(error) = self
             .mpv
             .command(&["playlist-play-index", &index.to_string()])
         {
-            self.clear_crossfade();
+            self.clear_photo_transition();
             return Err(error);
         }
         self.mpv.set("pause", "no")
     }
 
-    fn clear_crossfade(&mut self) {
-        if self.fade.take().is_some() {
-            let _ = self.mpv.command(&["overlay-remove", "1"]);
+    fn clear_photo_transition(&mut self) {
+        if self.photo_transition.take().is_some() {
+            PhotoTransition::clear(&self.mpv);
         }
     }
 
@@ -1814,6 +1854,13 @@ impl App {
                     self.scroll = 0;
                     return;
                 }
+                if matches!(
+                    self.menu,
+                    Some(Menu::SlideshowTransition | Menu::SlideshowTime)
+                ) {
+                    self.panel(Menu::Slideshow);
+                    return;
+                }
                 if self.menu == Some(Menu::HistoryItem) {
                     self.panel(Menu::Continue);
                     return;
@@ -1987,6 +2034,16 @@ impl App {
                 self.slideshow_music = None;
                 Ok(())
             }
+            Action::SlideshowTransition(transition) => {
+                self.update_slideshow_settings(slideshow::Settings {
+                    transition,
+                    ..self.slideshow_settings
+                })
+            }
+            Action::SlideshowTime(seconds) => self.update_slideshow_settings(slideshow::Settings {
+                seconds,
+                ..self.slideshow_settings
+            }),
             Action::StartSlideshow => self.start_slideshow(),
             Action::StopSlideshow => {
                 self.stop_slideshow();
@@ -2359,8 +2416,10 @@ impl App {
                 self.drag_photo_to(mouse);
                 if self.photo_drag.take().is_some_and(|drag| drag.moved) {
                     self.pressed = None;
-                    if let Some(slideshow) = &mut self.slideshow {
-                        slideshow.next = Instant::now() + SLIDE_INTERVAL;
+                    if let Some(slideshow) = &mut self.slideshow
+                        && slideshow.next.is_some()
+                    {
+                        slideshow.next = Some(Instant::now() + self.slideshow_settings.interval());
                     }
                     return;
                 }
@@ -2426,10 +2485,13 @@ impl App {
                 }
                 self.photo_drag = None;
                 self.photo_pan = [0.0; 2];
-                if self.fade.as_ref().is_some_and(|fade| fade.target != id)
+                if self
+                    .photo_transition
+                    .as_ref()
+                    .is_some_and(|animation| animation.target != id)
                     && QueueSnapshot::read(&self.mpv).current == Some(id)
                 {
-                    self.clear_crossfade();
+                    self.clear_photo_transition();
                 }
                 if self.live.as_ref().is_some_and(|live| live.clip_id != id) {
                     self.finish_live(false);
@@ -2534,7 +2596,7 @@ impl App {
                     self.prepare_photos();
                     if self.photos.is_none() {
                         self.stop_slideshow();
-                        if self.menu == Some(Menu::Slideshow) {
+                        if self.menu.is_some_and(Menu::is_slideshow) {
                             self.menu = None;
                         }
                     }
@@ -2604,8 +2666,12 @@ impl App {
                         self.photo_switch = None;
                         self.stop_slideshow();
                     }
-                    if self.fade.as_ref().is_some_and(|fade| fade.target == id) {
-                        self.clear_crossfade();
+                    if self
+                        .photo_transition
+                        .as_ref()
+                        .is_some_and(|animation| animation.target == id)
+                    {
+                        self.clear_photo_transition();
                     }
                     let pending = self.restore.filter(|restore| restore.id == id);
                     if pending.is_some() {
@@ -2629,14 +2695,11 @@ impl App {
                 {
                     self.opening = None;
                 }
-                if let (Some(fade), Some(id)) = (&mut self.fade, self.active_file) {
-                    fade.ready(id, Instant::now());
-                }
-                if let Some(slideshow) = &mut self.slideshow
-                    && self.photo_switch.is_none()
-                    && self.media.kind == Kind::Image
+                if let (Some(animation), Some(id)) = (&mut self.photo_transition, self.active_file)
                 {
-                    slideshow.next = Instant::now() + SLIDE_INTERVAL;
+                    animation.ready(&self.mpv, id);
+                } else {
+                    self.slide_visible(Instant::now());
                 }
             }
             Event::Pointer(event) => self.pointer(event),
@@ -2718,7 +2781,7 @@ impl App {
         #[cfg(windows)]
         let mut dark_hwnd = None;
         loop {
-            let interval = if self.fade.is_some()
+            let interval = if self.photo_transition.is_some()
                 || self.controls.active(Instant::now())
                 || self.dragging_volume()
                 || self.photo_drag.is_some()
@@ -2856,12 +2919,14 @@ impl App {
             if w <= 0 || h <= 0 {
                 continue;
             }
-            if self
-                .fade
-                .as_mut()
-                .is_some_and(|fade| !fade.draw(&self.mpv, (w, h), Instant::now()))
+            if let Some(animation) = &mut self.photo_transition
+                && !animation.draw(&self.mpv, (w, h), Instant::now())
             {
-                self.clear_crossfade();
+                let ready = animation.started();
+                self.clear_photo_transition();
+                if ready {
+                    self.slide_visible(Instant::now());
+                }
             }
             #[cfg(windows)]
             if (resize || dark_hwnd.is_none())
@@ -2987,6 +3052,7 @@ impl App {
                 font_query: &self.font_query,
                 photo_zoom: self.zoom,
                 slideshow_playing: self.slideshow.is_some(),
+                slideshow_settings: self.slideshow_settings,
                 slideshow_music: self.slideshow_music.as_deref(),
                 picking_music: self.picker,
                 stream: self.stream.as_ref().map(|input| ui::StreamView {
@@ -3269,7 +3335,7 @@ fn entry(
         last_volume: 100.0,
         picker: false,
         recent,
-        fade: None,
+        photo_transition: None,
         active_file: None,
         opening: None,
         cancelled_open: None,
@@ -3287,6 +3353,7 @@ fn entry(
         photo_switch: None,
         zoom: PhotoZoom::Fit,
         slideshow: None,
+        slideshow_settings: slideshow::Settings::load(),
         slideshow_music: None,
         photos: None,
         live: None,
