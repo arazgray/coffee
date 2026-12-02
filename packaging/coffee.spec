@@ -7,7 +7,7 @@ URL: https://github.com/arazgray/coffee
 Requires: mpv-libs >= 0.41
 Requires: xdg-utils
 Recommends: (xdg-desktop-portal or kdialog)
-Recommends: libheif, fontconfig
+Recommends: libheif, fontconfig, polkit
 %global debug_package %{nil}
 
 %description

@@ -152,6 +152,7 @@ def main(executable, probe):
         state = root / "state"
         saved = state / "coffee" / "playback-history.json"
         config = {"XDG_RUNTIME_DIR": name, "XDG_STATE_HOME": str(state),
+                   "COFFEE_NO_UPDATE_CHECK": "1",
                    "XDG_CONFIG_HOME": str(root / "config"), "COFFEE_LIBMPV": probe,
                    "XDG_CACHE_HOME": str(root / "cache"),
                    "COFFEE_TEST_IPC": str(ipc), "COFFEE_TEST_OSD": str(overlay)}

@@ -20,15 +20,15 @@
 
 ## Download
 
-**Coffee 1.13** · [Latest release](https://github.com/arazgray/coffee/releases/latest) · [SHA-256 checksums](https://github.com/arazgray/coffee/releases/download/v1.13/SHA256SUMS.txt)
+**Coffee 1.14** · [Latest release](https://github.com/arazgray/coffee/releases/latest) · [SHA-256 checksums](https://github.com/arazgray/coffee/releases/download/v1.14/SHA256SUMS.txt)
 
 | OS | Architecture |
 | --- | --- |
-| Linux — Ubuntu, Kubuntu, Debian (`.deb`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.13/coffee-1.13.0-amd64.deb) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.13/coffee-1.13.0-arm64.deb) |
-| Linux — Fedora (`.rpm`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.13/coffee-media-player-1.13.0-1.x86_64.rpm) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.13/coffee-media-player-1.13.0-1.aarch64.rpm) |
-| Linux — Arch and other distributions (`.tar.gz`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.13/coffee-1.13.0-linux-x86_64.tar.gz) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.13/coffee-1.13.0-linux-aarch64.tar.gz) |
-| macOS (`.zip`) | [Apple Silicon (ARM64)](https://github.com/arazgray/coffee/releases/download/v1.13/coffee-1.13.0-macos-arm64.zip) · [Intel (x86-64)](https://github.com/arazgray/coffee/releases/download/v1.13/coffee-1.13.0-macos-x86_64.zip) |
-| Windows x64 | [Setup (.exe)](https://github.com/arazgray/coffee/releases/download/v1.13/coffee-1.13.0-windows-x86_64-setup.exe) · [Portable (.zip)](https://github.com/arazgray/coffee/releases/download/v1.13/coffee-1.13.0-windows-x86_64.zip) · [Runtime sources](https://github.com/arazgray/coffee/releases/download/v1.13/coffee-1.13.0-windows-x86_64-runtime-sources.zip) |
+| Linux — Ubuntu, Kubuntu, Debian (`.deb`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.14/coffee-1.14.0-amd64.deb) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.14/coffee-1.14.0-arm64.deb) |
+| Linux — Fedora (`.rpm`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.14/coffee-media-player-1.14.0-1.x86_64.rpm) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.14/coffee-media-player-1.14.0-1.aarch64.rpm) |
+| Linux — Arch and other distributions (`.tar.gz`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.14/coffee-1.14.0-linux-x86_64.tar.gz) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.14/coffee-1.14.0-linux-aarch64.tar.gz) |
+| macOS (`.zip`) | [Apple Silicon (ARM64)](https://github.com/arazgray/coffee/releases/download/v1.14/coffee-1.14.0-macos-arm64.zip) · [Intel (x86-64)](https://github.com/arazgray/coffee/releases/download/v1.14/coffee-1.14.0-macos-x86_64.zip) |
+| Windows x64 | [Setup (.exe)](https://github.com/arazgray/coffee/releases/download/v1.14/coffee-1.14.0-windows-x86_64-setup.exe) · [Portable (.zip)](https://github.com/arazgray/coffee/releases/download/v1.14/coffee-1.14.0-windows-x86_64.zip) · [Runtime sources](https://github.com/arazgray/coffee/releases/download/v1.14/coffee-1.14.0-windows-x86_64-runtime-sources.zip) |
 
 ## Install
 
@@ -42,6 +42,12 @@ Coffee requires **libmpv 0.41 or newer**.
 To build from source, install Rust and run `cargo test --locked` and `cargo build --release --locked`. On Linux, `sh install.sh` installs the result for the current user. `coffee --smoke-test path/to/media` checks opening and decoding a file without creating a player window. `COFFEE_LIBMPV` can point to a different libmpv installation.
 
 **Smooth Playback** needs the FFmpeg command-line program with `libx264` and `zscale` for the software path. Seek thumbnails also use it; the timeline still displays times and chapter names without it. Install `ffmpeg` from your Linux package manager or `brew install ffmpeg` on macOS. Set `COFFEE_FFMPEG` to use a different executable. On Linux, the subtitle font picker uses `fc-list` from the `fontconfig` package.
+
+## Updating Coffee
+
+Coffee checks GitHub in the background when the main window opens and periodically while it stays open. When a newer stable version is available, **Update** appears beside **Info** in the top bar, or inside **Info** in a narrow window. Clicking **Update** downloads the matching package, verifies its SHA-256, saves your playback position, and restarts Coffee after installation. The check alone never installs anything. Set `COFFEE_NO_UPDATE_CHECK=1` to turn off background checks, or use `coffee --check-update` for a one-time check.
+
+Linux `.deb` and `.rpm` installs use the system package manager and may ask for administrator approval via PolicyKit (`pkexec`). On macOS, Coffee uses Homebrew for its cask in Applications or replaces a standalone `Coffee.app`; macOS may ask for approval. For the portable Windows build, keep Coffee in its own folder and close any separate photo windows before updating.
 
 ## Playback
 

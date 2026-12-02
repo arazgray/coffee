@@ -22,7 +22,7 @@ Section: video
 Priority: optional
 Architecture: $deb_arch
 Depends: libc6 (>= 2.39), libmpv2 (>= 0.41), xdg-utils
-Recommends: xdg-desktop-portal | kdialog, libheif1, libheif-plugin-libde265, fontconfig
+Recommends: xdg-desktop-portal | kdialog, libheif1, libheif-plugin-libde265, fontconfig, pkexec
 Maintainer: Araz Gray
 Homepage: https://github.com/arazgray/coffee
 Description: Coffee native media player

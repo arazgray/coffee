@@ -18,6 +18,7 @@ mod seek_preview;
 mod state;
 mod subtitles;
 mod ui;
+mod updates;
 
 use crossfade::Crossfade;
 use engine::{Engine, Event, PlaybackPosition, PointerEvent};
@@ -60,6 +61,9 @@ enum Input {
     Quit,
     Picked(Picker, Result<Vec<String>, String>),
     FontsLoaded(fonts::Catalog),
+    UpdateChecked(Result<Option<updates::Update>, String>),
+    UpdateProgress(u8),
+    UpdatePrepared(Result<updates::Prepared, String>),
 }
 
 #[derive(Default)]
@@ -432,9 +436,47 @@ struct App {
     seek_preview: seek_preview::Preview,
     queue_snapshot: QueueSnapshot,
     playlist_changed: Option<Instant>,
+    next_update_check: Option<Instant>,
+    update: Option<updates::Update>,
+    update_progress: Option<u8>,
 }
 
 impl App {
+    fn check_update(&mut self) {
+        if self
+            .next_update_check
+            .is_none_or(|due| Instant::now() < due)
+            || self.update_progress.is_some()
+        {
+            return;
+        }
+        self.next_update_check = Some(Instant::now() + updates::CHECK_INTERVAL);
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            // Offline playback works normally; a failed check is silent.
+            let _ = tx.send(Input::UpdateChecked(updates::check()));
+        });
+    }
+
+    fn start_update(&mut self) {
+        if self.update_progress.is_some() {
+            return;
+        }
+        let Some(update) = self.update.clone() else {
+            return;
+        };
+        self.menu = None;
+        self.focus = None;
+        self.update_progress = Some(0);
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = updates::prepare(update, |progress| {
+                let _ = tx.send(Input::UpdateProgress(progress));
+            });
+            let _ = tx.send(Input::UpdatePrepared(result));
+        });
+    }
+
     fn stream_dialog(&mut self, cancel: bool) -> Result<(), String> {
         if cancel {
             self.stream = None;
@@ -1621,6 +1663,29 @@ impl App {
     fn receive(&mut self, input: Input) {
         match input {
             Input::FontsLoaded(catalog) => self.fonts = catalog,
+            Input::UpdateChecked(Ok(update)) => {
+                if self.update_progress.is_none() {
+                    if self.update.is_none() && update.is_some() {
+                        self.hovered = Instant::now();
+                    }
+                    self.update = update;
+                }
+            }
+            Input::UpdateChecked(Err(_)) => {
+                self.next_update_check = Some(Instant::now() + updates::RETRY_INTERVAL);
+            }
+            Input::UpdateProgress(percent) => {
+                if self.update_progress.is_some() {
+                    self.update_progress = Some(percent);
+                }
+            }
+            Input::UpdatePrepared(result) => {
+                self.update_progress = None;
+                match result.and_then(updates::Prepared::hand_off) {
+                    Ok(()) => self.action(Action::Quit),
+                    Err(error) => self.note(error),
+                }
+            }
             #[cfg(target_os = "macos")]
             Input::MacKey(key, repeat) => {
                 if !self.picker
@@ -1718,6 +1783,10 @@ impl App {
     fn action(&mut self, action: Action) {
         self.hovered = Instant::now();
         let result = match action {
+            Action::Update => {
+                self.start_update();
+                return;
+            }
             Action::Menu(menu) => {
                 self.panel(menu);
                 return;
@@ -2696,6 +2765,7 @@ impl App {
                 continue;
             }
             last_frame = Instant::now();
+            self.check_update();
             self.tick_slideshow();
             if last_metadata.elapsed() > Duration::from_millis(250) {
                 self.refresh_media();
@@ -2807,6 +2877,7 @@ impl App {
                 || self.opening.is_some()
                 || self.failure.is_some()
                 || self.focus.is_some()
+                || self.update_progress.is_some()
                 || if let Some(slideshow) = &self.slideshow {
                     self.photo_drag.is_some()
                         || slideshow.controls_until.is_some_and(|until| now < until)
@@ -2850,12 +2921,17 @@ impl App {
             let has_image =
                 self.seek_preview
                     .update(&self.mpv, request, self.timing.duration, preview_allowed);
+            let update_version = self.update.as_ref().map(updates::Update::version);
             let frame = ui::draw(View {
                 w,
                 h,
                 backing_scale,
                 mouse: self.timing.mouse.unwrap_or((-100, -100)),
                 media: &self.media,
+                update: update_version.as_deref().map(|version| ui::UpdateView {
+                    version,
+                    progress: self.update_progress,
+                }),
                 opening: self.opening.as_ref().map(|opening| opening.since.elapsed()),
                 failure: self.failure.as_ref().map(|failure| ui::FailureView {
                     source: &failure.source,
@@ -3163,6 +3239,8 @@ fn entry(
         .map(PathBuf::from)
         .or_else(|| env::var_os("USERPROFILE").map(PathBuf::from))
         .unwrap_or_else(env::temp_dir);
+    let next_update_check =
+        (playback.is_some() && env::var_os("COFFEE_NO_UPDATE_CHECK").is_none()).then(Instant::now);
     let mut app = App {
         mpv,
         playback,
@@ -3227,6 +3305,9 @@ fn entry(
         seek_preview: seek_preview::Preview::default(),
         queue_snapshot: QueueSnapshot::default(),
         playlist_changed: None,
+        next_update_check,
+        update: None,
+        update_progress: None,
     };
     if let Some(photo) = photo {
         app.mpv.command(&["loadfile", &photo, "replace"])?;
@@ -3269,6 +3350,32 @@ fn run_entry(tx: Sender<Input>, rx: Receiver<Input>, platform_files: Vec<String>
 }
 
 fn main() {
+    match env::args_os()
+        .nth(1)
+        .as_deref()
+        .and_then(|arg| arg.to_str())
+    {
+        Some("--apply-coffee-update") => {
+            if let Err(error) = updates::run_helper() {
+                eprintln!("Coffee update: {error}");
+                platform::error_dialog(&error);
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("--check-update") => {
+            match updates::check() {
+                Ok(Some(update)) => println!("Coffee {} is available.", update.version()),
+                Ok(None) => println!("Coffee is up to date."),
+                Err(error) => {
+                    eprintln!("Coffee update: {error}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
     let (tx, rx) = mpsc::channel();
     #[cfg(target_os = "macos")]
     if !env::args_os().any(|arg| arg == "--smoke-test" || arg == "--version") {

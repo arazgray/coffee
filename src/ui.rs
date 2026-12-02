@@ -51,6 +51,7 @@ pub enum Menu {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
+    Update,
     Menu(Menu),
     ClickStage,
     ClickBar,
@@ -307,7 +308,12 @@ impl Frame {
         else {
             return;
         };
-        let label = match action {
+        let update_tip;
+        let label: &str = match action {
+            Action::Update => {
+                update_tip = update_label(v.update);
+                &update_tip
+            }
             Action::Play if v.paused => "Play · Space / K",
             Action::Play => "Pause · Space / K",
             Action::Previous if v.media.kind == Kind::Image => "Previous photo · ← / [",
@@ -595,12 +601,26 @@ pub struct FailureView<'a> {
 }
 
 #[derive(Clone, Copy)]
+pub struct UpdateView<'a> {
+    pub version: &'a str,
+    pub progress: Option<u8>,
+}
+
+fn update_label(update: Option<UpdateView<'_>>) -> String {
+    update.map_or_else(
+        || "Update Coffee".to_owned(),
+        |update| format!("Update to Coffee {}", update.version),
+    )
+}
+
+#[derive(Clone, Copy)]
 pub struct View<'a> {
     pub w: i32,
     pub h: i32,
     pub backing_scale: f64,
     pub mouse: (i32, i32),
     pub media: &'a Media,
+    pub update: Option<UpdateView<'a>>,
     pub opening: Option<Duration>,
     pub failure: Option<FailureView<'a>>,
     pub bookmarks: &'a [Bookmark],
@@ -1679,6 +1699,10 @@ fn top(f: &mut Frame, v: View<'_>) {
     );
     let window_buttons = !v.fullscreen && !v.native_titlebar;
     let right = if window_buttons { 100 } else { 8 };
+    let update = v
+        .update
+        .filter(|_| v.w - right - 164 >= OPEN_LEFT + OPEN_WIDTH + 6);
+    let right_room = if update.is_some() { 164 } else { 76 };
     if v.w > 370 {
         let tag = match v.media.kind {
             Kind::Empty => "NO MEDIA",
@@ -1703,7 +1727,22 @@ fn top(f: &mut Frame, v: View<'_>) {
             7,
             TEXT,
             false,
-            &shorten(&v.media.title, ((v.w - right - 76 - x) / 7).max(0) as usize),
+            &shorten(
+                &v.media.title,
+                ((v.w - right - right_room - x) / 7).max(0) as usize,
+            ),
+        );
+    }
+    if let Some(update) = update {
+        let text = update
+            .progress
+            .map_or_else(|| "Update".to_owned(), |percent| format!("↓ {percent}%"));
+        f.button(
+            Rect::new(v.w - right - 161, 7, 85, 30),
+            &text,
+            v,
+            (true, update.progress.is_none()),
+            Action::Update,
         );
     }
     for (offset, icon, menu) in [(67, "Info", Menu::About), (34, "Keyboard", Menu::Shortcuts)] {
@@ -2543,11 +2582,18 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
         Menu::About => {
             rows.extend([
                 note("Coffee"),
+                note(concat!("Version ", env!("CARGO_PKG_VERSION"))),
                 note("Video, photo and music playback."),
                 note("Built in Rust. Rendered by libmpv."),
                 row("GitHub", Action::Link("https://github.com/arazgray/coffee")),
                 row("Made by Araz Gray", Action::Link("https://arazgray.com")),
             ]);
+            if let Some(update) = v.update {
+                rows.push(update.progress.map_or_else(
+                    || row(update_label(Some(update)), Action::Update),
+                    |percent| note(format!("Downloading update · {percent}%")),
+                ));
+            }
             "ABOUT COFFEE"
         }
         Menu::Shortcuts => {
@@ -3098,6 +3144,7 @@ mod tests {
             backing_scale: 1.0,
             mouse: (0, 0),
             media,
+            update: None,
             opening: None,
             failure: None,
             bookmarks: &[],
@@ -3640,6 +3687,36 @@ mod tests {
         assert_eq!(frame.at(point(500, 250)), Action::ClickStage);
         assert_eq!(frame.at(point(500, 575)), Action::ClickBar);
         assert_eq!(frame.at(point(27, 575)), Action::Play);
+    }
+
+    #[test]
+    fn update_is_next_to_top_bar_info_and_disabled_during_download() {
+        let media = Media::default();
+        let mut v = video(&media);
+        assert!(!draw(v).focus_targets(true).contains(&Action::Update));
+        v.update = Some(UpdateView {
+            version: "1.14.0",
+            progress: None,
+        });
+        let f = draw(v);
+        let info = f
+            .hits
+            .iter()
+            .find(|(_, action)| *action == Action::Menu(Menu::About))
+            .unwrap()
+            .0;
+        let update = f
+            .hits
+            .iter()
+            .find(|(_, action)| *action == Action::Update)
+            .unwrap()
+            .0;
+        assert_eq!(update.y, info.y);
+        assert!(update.x + update.w < info.x);
+        v.update.as_mut().unwrap().progress = Some(50);
+        let downloading = draw(v);
+        assert!(downloading.osd().contains("50%"));
+        assert!(!downloading.focus_targets(true).contains(&Action::Update));
     }
 
     #[test]
