@@ -1,163 +1,126 @@
-name: Build Coffee packages
+name: Stage Coffee 1.16 release assets
 
-on:
-  workflow_dispatch:
+on: workflow_dispatch
 
 permissions:
-  contents: read
+  actions: read
+  contents: write
 
 jobs:
-  linux:
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            arch: x86_64
-          - runner: ubuntu-24.04-arm
-            arch: aarch64
+  stage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      REPO: arazgray/coffee
+      TAG: v1.16
+      VERSION: 1.16.0
+      BUILD_RUN: '47294992566'
+      SOURCE: 2977df4ac6846e13ce87298a523d2e7ea3a70428
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked
-      - run: cargo build --locked --release
-      - run: sudo apt-get update && sudo apt-get install -y rpm
-      - run: sh packaging/linux.sh
-      - name: Test the Linux package on Ubuntu 26.04
+      - name: Verify the build and destination draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python3 tests/photo_formats.py target/photo-formats
-          docker run --rm -v "$PWD:/coffee:ro" ubuntu:26.04 sh -ec '
-            apt-get -qq update
-            DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends /coffee/dist/*.deb libheif-plugin-libde265
-            coffee --smoke-test --preload /coffee/tests/fixtures/animated.webp
-            output=$(coffee --smoke-test --preload /coffee/tests/fixtures/grid.heic)
-            printf "%s\n" "$output" | grep -F "128 × 96"
-            for file in /coffee/target/photo-formats/preview.*; do
-              output=$(coffee --smoke-test --preload "$file")
-              printf "%s\n" "$output" | grep -F "64 × 48"
-            done
-            svg=$(coffee --smoke-test /coffee/target/photo-formats/preview.svg)
-            printf "%s\n" "$svg" | grep -F "Format: png_pipe"
-          '
-      - uses: actions/upload-artifact@v6
+          set -euo pipefail
+          test "$(gh run view "$BUILD_RUN" --repo "$REPO" --json headSha,conclusion --jq 'select(.conclusion == "success") | .headSha')" = "$SOURCE"
+          test "$(gh api "repos/$REPO/releases" --jq ".[] | select(.tag_name == \"$TAG\" and .draft == true and .target_commitish == \"$SOURCE\") | .id")" != ""
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: linux-${{ matrix.arch }}
-          path: dist/*
-          if-no-files-found: error
+          ref: ${{ env.SOURCE }}
+          path: source
+          persist-credentials: false
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ env.BUILD_RUN }}
+          path: builds
+      - name: Verify packages and write SHA-256 checksums
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          import plistlib
+          import re
+          import subprocess
+          import tarfile
+          import zipfile
 
-  windows:
-    runs-on: windows-2025
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked
-      - run: cargo build --locked --release
-      - uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          update: true
-          install: >-
-            python binutils mingw-w64-ucrt-x86_64-mpv
-            mingw-w64-ucrt-x86_64-libheif mingw-w64-ucrt-x86_64-ffmpeg
-      - name: Stage Coffee and its runtime
-        shell: msys2 {0}
+          version, tag = os.environ["VERSION"], os.environ["TAG"]
+          notice = b"Third-party notice: Skia's RWTMO curve"
+          downloads = Path("source/README.md").read_text().split("## Download\n")[1].split("## Install\n")[0]
+          links = set(re.findall(rf"https://github\.com/arazgray/coffee/releases/download/{re.escape(tag)}/([^\s)]+)", downloads))
+          paths = list(Path("builds").glob("*/*"))
+          assert len(paths) == 11 and {p.name for p in paths} | {"SHA256SUMS.txt"} == links, paths
+          assets = Path("assets")
+          assets.mkdir()
+          for p in paths:
+              assert p.is_file() and p.stat().st_size > 0, p
+              if p.name.endswith("-runtime-sources.zip"):
+                  with zipfile.ZipFile(p) as z:
+                      assert z.testzip() is None, p
+                      manifest = z.read("MSYS2-packages.txt").decode()
+                      expected = set(re.findall(r"/([^/\s]+\.src\.tar\.zst)", manifest))
+                      assert len(expected) > 10 and expected <= set(z.namelist()), p
+              elif p.suffix == ".zip":
+                  with zipfile.ZipFile(p) as z:
+                      assert z.testzip() is None, p
+                      if "-macos-" in p.name:
+                          base = "Coffee.app/Contents"
+                          assert f"{base}/MacOS/Coffee" in z.namelist(), p
+                          plist = plistlib.loads(z.read(f"{base}/Info.plist"))
+                          assert plist["CFBundleShortVersionString"] == version, p
+                          assert plist["LSEnvironment"]["MPVBUNDLE"] == "true", p
+                          assert notice in z.read(f"{base}/Resources/LICENSE"), p
+                          assert z.read(f"{base}/Resources/{plist['CFBundleIconFile']}.icns")[:4] == b"icns", p
+                      else:
+                          assert {"Coffee.exe", "ffmpeg.exe", "libmpv-2.dll", "libheif.dll"} <= set(z.namelist()), p
+                          assert notice in z.read("LICENSE"), p
+              elif p.name.endswith(".tar.gz"):
+                  arch = p.name.removesuffix(".tar.gz").split("-")[-1]
+                  with tarfile.open(p, "r:gz") as t:
+                      assert t.getmember(f"coffee-linux-{arch}/bin/coffee").isfile(), p
+                      assert notice in t.extractfile(f"coffee-linux-{arch}/share/doc/coffee/copyright").read(), p
+              elif p.suffix == ".deb":
+                  def field(name):
+                      return subprocess.check_output(["dpkg-deb", "-f", p, name], text=True).strip()
+                  assert field("Package") == "coffee-media-player", p
+                  assert field("Version") == version and field("Architecture") == p.stem.split("-")[-1], p
+              elif p.suffix in {".rpm", ".exe"}:
+                  with p.open("rb") as f:
+                      magic = b"\xed\xab\xee\xdb" if p.suffix == ".rpm" else b"MZ"
+                      assert f.read(len(magic)) == magic, p
+              else:
+                  raise ValueError(p)
+              p.rename(assets / p.name)
+              print(f"Verified {p.name}", flush=True)
+          PY
+          cd assets
+          sha256sum -- *.deb *.rpm *.tar.gz *.zip *.exe > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+      - name: Upload and verify the draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        working-directory: assets
         run: |
-          mkdir -p staging dist
-          version="$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)"
-          cp target/release/coffee.exe staging/Coffee.exe
-          cp README.md LICENSE assets/LUCIDE-LICENSE staging/
-          /usr/bin/python3 packaging/windows-runtime.py "$MINGW_PREFIX" staging "dist/coffee-${version}-windows-x86_64-runtime-sources.zip"
-      - shell: pwsh
-        run: |
-          $Version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
-          Compress-Archive -Path staging/* -DestinationPath "dist/coffee-${Version}-windows-x86_64.zip"
-          choco install innosetup --yes --no-progress
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $ISCC = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe" | Select-Object -First 1
-          if (!$ISCC) { throw "Inno Setup compiler was not found" }
-          & $ISCC.FullName "/DAppVersion=$Version" "/O$PWD\dist" packaging/windows.iss
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Verify a standalone Windows installation
-        shell: pwsh
-        run: |
-          $env:MSYS2_ROOT = "$PWD\not-an-msys2-install"
-          $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notmatch '(?i)msys64|\\ucrt64\\' }) -join ';'
-          Expand-Archive -Path (Get-ChildItem dist/*-windows-x86_64.zip).FullName -DestinationPath installed
-          $Setup = (Get-ChildItem dist/*-setup.exe).FullName
-          $SetupDir = "$PWD\installed-from-setup"
-          $Result = Start-Process $Setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$SetupDir`"" -Wait -PassThru
-          if ($Result.ExitCode -ne 0) { exit $Result.ExitCode }
-          & "$SetupDir\ffmpeg.exe" -version
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          foreach ($Fixture in 'animated.webp', 'grid.heic') {
-            $Result = Start-Process "$SetupDir\Coffee.exe" -ArgumentList '--smoke-test', '--preload', "tests/fixtures/$Fixture" -Wait -PassThru -RedirectStandardOutput smoke.log
-            Get-Content smoke.log
-            if ($Result.ExitCode -ne 0) { exit $Result.ExitCode }
-            if ($Fixture -eq 'grid.heic' -and -not (Select-String -Quiet -Path smoke.log -Pattern '128 × 96')) { exit 1 }
-          }
-          python tests/photo_formats.py target/photo-formats
-          foreach ($File in Get-ChildItem target/photo-formats/preview.*) {
-            $Result = Start-Process installed/Coffee.exe -ArgumentList '--smoke-test', '--preload', "target/photo-formats/$($File.Name)" -Wait -PassThru -RedirectStandardOutput smoke.log
-            Get-Content smoke.log
-            if ($Result.ExitCode -ne 0 -or -not (Select-String -Quiet -Path smoke.log -Pattern '64 × 48')) { exit 1 }
-          }
-      - uses: actions/upload-artifact@v6
-        with:
-          name: windows-x86_64
-          path: dist/*
-          if-no-files-found: error
-          compression-level: 0
+          set -euo pipefail
+          release_id=$(gh api "repos/$REPO/releases" --jq ".[] | select(.tag_name == \"$TAG\" and .draft == true and .target_commitish == \"$SOURCE\") | .id")
+          test -n "$release_id"
+          gh release upload "$TAG" ./* --repo "$REPO"
+          gh api "repos/$REPO/releases/$release_id" > ../draft.json
+          python3 - <<'PY'
+          from hashlib import file_digest
+          from pathlib import Path
+          import json
+          import os
 
-  macos:
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            arch: arm64
-          - runner: macos-15-intel
-            arch: x86_64
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked
-      - run: cargo build --locked --release
-      - run: brew install mpv libheif
-      - run: sh packaging/macos.sh
-      - name: Decode media with Coffee.app
-        run: |
-          ditto -x -k dist/*.zip installed
-          codesign --verify --strict installed/Coffee.app
-          plist=installed/Coffee.app/Contents/Info.plist
-          test "$(plutil -extract LSEnvironment.MPVBUNDLE raw -o - "$plist")" = true
-          icon=$(plutil -extract CFBundleIconFile raw -o - "$plist")
-          test -s "installed/Coffee.app/Contents/Resources/$icon.icns"
-          installed/Coffee.app/Contents/MacOS/Coffee --smoke-test --preload tests/fixtures/animated.webp
-          output=$(installed/Coffee.app/Contents/MacOS/Coffee --smoke-test --preload tests/fixtures/grid.heic)
-          printf '%s\n' "$output" | grep -F '128 × 96'
-          python3 tests/photo_formats.py target/photo-formats
-          for file in target/photo-formats/preview.*; do
-            output=$(installed/Coffee.app/Contents/MacOS/Coffee --smoke-test --preload "$file")
-            printf '%s\n' "$output" | grep -F '64 × 48'
-          done
-      - name: Verify macOS keyboard shortcuts
-        run: |
-          mpv="$(brew --prefix mpv)"
-          probe="$RUNNER_TEMP/coffee-keyboard-probe.dylib"
-          clang -fobjc-arc -dynamiclib -framework AppKit -I"$mpv/include" -L"$mpv/lib" \
-            -lmpv tests/macos-keyboard-probe.m -o "$probe"
-          python3 tests/macos-keyboard.py \
-            "$PWD/installed/Coffee.app/Contents/MacOS/Coffee" "$probe" "$mpv/lib/libmpv.2.dylib"
-      - name: Check Finder opens, separate photo windows, and the shared playback queue
-        run: |
-          mpv="$(brew --prefix mpv)"
-          probe="$RUNNER_TEMP/coffee-keyboard-probe.dylib"
-          python3 tests/desktop-open.py \
-            "$PWD/installed/Coffee.app/Contents/MacOS/Coffee" "$probe" "$mpv/lib/libmpv.2.dylib"
-      - uses: actions/upload-artifact@v6
-        with:
-          name: macos-${{ matrix.arch }}
-          path: dist/*
-          if-no-files-found: error
+          release = json.loads(Path("../draft.json").read_text())
+          assert release["draft"] and release["target_commitish"] == os.environ["SOURCE"]
+          expected = {}
+          for p in Path.cwd().iterdir():
+              with p.open("rb") as f:
+                  expected[p.name] = (p.stat().st_size, "sha256:" + file_digest(f, "sha256").hexdigest())
+          actual = {a["name"]: (a["size"], a["digest"]) for a in release["assets"] if a["state"] == "uploaded"}
+          assert len(expected) == 12 and expected == actual, (expected, actual)
+          print(f"Verified all 12 draft assets by size and SHA-256: {release['html_url']}")
+          PY
