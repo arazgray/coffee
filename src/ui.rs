@@ -10,6 +10,7 @@ use crate::{
         display_name, is_stream, time,
     },
     subtitles::{CaptionStyle, Direction, ENCODINGS, Encoding},
+    tone_mapping::{Controls as MappingControls, Setting as MappingSetting},
 };
 use std::{fmt::Write, time::Duration};
 
@@ -45,6 +46,7 @@ pub enum Menu {
     SubtitleEncoding,
     SubtitleFont,
     Playback,
+    Mapping,
     Decoder,
     Rendering,
     Info,
@@ -129,6 +131,9 @@ pub enum Action {
     Delay(DelayTrack, Option<Step>),
     Quality(&'static str),
     Hdr(Hdr),
+    CustomMapping(bool),
+    MappingStep(MappingSetting, Step),
+    ResetMapping,
     Decode(DecodeChoice),
     Render(RenderMode),
     Fullscreen,
@@ -678,6 +683,7 @@ pub struct View<'a> {
     pub context_anchor: Option<(i32, i32)>,
     pub scroll: usize,
     pub hdr: Hdr,
+    pub mapping: MappingControls,
     pub devices: &'a [DecoderGpu],
     pub decoder: DecodeChoice,
     pub render_mode: RenderMode,
@@ -2120,6 +2126,7 @@ struct Row {
 enum Stepper {
     Speed,
     Delay(DelayTrack),
+    Mapping(MappingSetting),
 }
 
 fn row(label: impl Into<String>, action: Action) -> Row {
@@ -2192,6 +2199,10 @@ fn stepper_buttons(f: &mut Frame, v: View<'_>, row: Rect, control: Stepper) {
                 Action::Delay(track, Some(step)),
                 v.sync_delay.advance(step).is_some(),
             ),
+            Stepper::Mapping(setting) => (
+                Action::MappingStep(setting, step),
+                v.mapping.step(setting, step).is_some(),
+            ),
         };
         f.icon_button(
             Rect::new(x, r.y + 1, side, r.h - 2),
@@ -2205,6 +2216,7 @@ fn stepper_buttons(f: &mut Frame, v: View<'_>, row: Rect, control: Stepper) {
     }
     let value = match control {
         Stepper::Speed => speed_label(v.speed),
+        Stepper::Mapping(setting) => v.mapping.label(setting),
         Stepper::Delay(track) => {
             if v.sync_delay != SyncDelay::default() {
                 let reset = Rect::new(r.x + side + 2, r.y + 1, r.w - 2 * side - 4, r.h - 2);
@@ -2551,6 +2563,7 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
                         Action::Hdr(Hdr::Prefer),
                         v.hdr == Hdr::Prefer,
                     ),
+                    row("Custom Mapping", Action::Menu(Menu::Mapping)),
                     row("Video decoder", Action::Menu(Menu::Decoder)),
                     row("Rendering quality", Action::Menu(Menu::Rendering)),
                 ]);
@@ -2567,6 +2580,29 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
                 }
             }
             "PLAYBACK"
+        }
+        Menu::Mapping => {
+            rows.extend([
+                note("Applies to HDR video on SDR output only."),
+                selected(
+                    "Chrome default (RWTMO)",
+                    Action::CustomMapping(false),
+                    !v.mapping.custom,
+                ),
+                selected(
+                    "Use custom values",
+                    Action::CustomMapping(true),
+                    v.mapping.custom,
+                ),
+            ]);
+            for setting in MappingSetting::ALL {
+                rows.extend([note(setting.label()), stepper(Stepper::Mapping(setting))]);
+            }
+            rows.extend([
+                row("Reset to Chrome defaults", Action::ResetMapping),
+                row("Back to Playback", Action::Menu(Menu::Playback)),
+            ]);
+            "CUSTOM MAPPING"
         }
         Menu::Decoder => {
             rows.push(selected(
@@ -2612,7 +2648,7 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
             } else {
                 "Active: Quality · higher-quality scaling"
             }));
-            rows.push(note("Fast uses static HDR tone mapping when needed."));
+            rows.push(note("Fast disables renderer peak detection."));
             rows.push(row("Back to Playback", Action::Menu(Menu::Playback)));
             "RENDERING QUALITY"
         }
@@ -3277,6 +3313,7 @@ mod tests {
             context_anchor: None,
             scroll: 0,
             hdr: Hdr::Auto,
+            mapping: MappingControls::default(),
             devices: &[],
             decoder: DecodeChoice::Auto,
             render_mode: RenderMode::Auto,

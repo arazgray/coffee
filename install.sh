@@ -16,6 +16,7 @@ trap 'rm -f -- "$staged"' EXIT
 install -m755 target/release/coffee "$staged"
 mv -f -- "$staged" "$binary"
 install -Dm644 assets/icon.png "$icons/coffee.png"
+install -Dm644 LICENSE "$data/coffee/LICENSE"
 install -Dm644 assets/LUCIDE-LICENSE "$data/coffee/LUCIDE-LICENSE"
 mkdir -p "$apps"
 cat > "$launcher" <<EOF

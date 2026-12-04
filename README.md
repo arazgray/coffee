@@ -20,15 +20,15 @@
 
 ## Download
 
-**Coffee 1.15** · [Latest release](https://github.com/arazgray/coffee/releases/latest) · [SHA-256 checksums](https://github.com/arazgray/coffee/releases/download/v1.15/SHA256SUMS.txt)
+**Coffee 1.16** · [Latest release](https://github.com/arazgray/coffee/releases/latest) · [SHA-256 checksums](https://github.com/arazgray/coffee/releases/download/v1.16/SHA256SUMS.txt)
 
 | OS | Architecture |
 | --- | --- |
-| Linux — Ubuntu, Kubuntu, Debian (`.deb`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.15/coffee-1.15.0-amd64.deb) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.15/coffee-1.15.0-arm64.deb) |
-| Linux — Fedora (`.rpm`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.15/coffee-media-player-1.15.0-1.x86_64.rpm) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.15/coffee-media-player-1.15.0-1.aarch64.rpm) |
-| Linux — Arch and other distributions (`.tar.gz`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.15/coffee-1.15.0-linux-x86_64.tar.gz) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.15/coffee-1.15.0-linux-aarch64.tar.gz) |
-| macOS (`.zip`) | [Apple Silicon (ARM64)](https://github.com/arazgray/coffee/releases/download/v1.15/coffee-1.15.0-macos-arm64.zip) · [Intel (x86-64)](https://github.com/arazgray/coffee/releases/download/v1.15/coffee-1.15.0-macos-x86_64.zip) |
-| Windows x64 | [Setup (.exe)](https://github.com/arazgray/coffee/releases/download/v1.15/coffee-1.15.0-windows-x86_64-setup.exe) · [Portable (.zip)](https://github.com/arazgray/coffee/releases/download/v1.15/coffee-1.15.0-windows-x86_64.zip) · [Runtime sources](https://github.com/arazgray/coffee/releases/download/v1.15/coffee-1.15.0-windows-x86_64-runtime-sources.zip) |
+| Linux — Ubuntu, Kubuntu, Debian (`.deb`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.16/coffee-1.16.0-amd64.deb) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.16/coffee-1.16.0-arm64.deb) |
+| Linux — Fedora (`.rpm`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.16/coffee-media-player-1.16.0-1.x86_64.rpm) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.16/coffee-media-player-1.16.0-1.aarch64.rpm) |
+| Linux — Arch and other distributions (`.tar.gz`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.16/coffee-1.16.0-linux-x86_64.tar.gz) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.16/coffee-1.16.0-linux-aarch64.tar.gz) |
+| macOS (`.zip`) | [Apple Silicon (ARM64)](https://github.com/arazgray/coffee/releases/download/v1.16/coffee-1.16.0-macos-arm64.zip) · [Intel (x86-64)](https://github.com/arazgray/coffee/releases/download/v1.16/coffee-1.16.0-macos-x86_64.zip) |
+| Windows x64 | [Setup (.exe)](https://github.com/arazgray/coffee/releases/download/v1.16/coffee-1.16.0-windows-x86_64-setup.exe) · [Portable (.zip)](https://github.com/arazgray/coffee/releases/download/v1.16/coffee-1.16.0-windows-x86_64.zip) · [Runtime sources](https://github.com/arazgray/coffee/releases/download/v1.16/coffee-1.16.0-windows-x86_64-runtime-sources.zip) |
 
 ## Install
 
@@ -130,9 +130,17 @@ Many of the same audio codecs also play as tracks inside video containers, inclu
 
 ## HDR and hardware decoding
 
-Coffee uses libmpv's `gpu-next` renderer. On Wayland it tries Vulkan first, keeping video on the native renderer and the controls in an SDR overlay. **Playback** contains **Off (SDR only)**, **Automatic HDR**, **Prefer native HDR**, **Video decoder**, and **Rendering quality**.
+Coffee uses libmpv's `gpu-next` renderer. On Wayland it tries Vulkan first, keeping video on the native renderer and the controls in an SDR overlay. **Playback** contains **Off (SDR only)**, **Automatic HDR**, **Prefer native HDR**, **Custom Mapping**, **Video decoder**, and **Rendering quality**.
 
-**Video info** shows the actual decoder, display target, and dropped frames. Choosing a GPU cannot accelerate a codec that it does not support. The default rendering mode switches to lighter scaling and static tone mapping for 4K at 50 fps or above. HDR presentation still depends on the GPU, driver, and display.
+For PQ/HDR10 or HLG played to a supported SDR target, Coffee uses the default SDR Reference White Tone Mapping Operator (RWTMO) from the [Skia revision pinned by Chrome 158](https://skia.googlesource.com/skia/+/3279352fdf1fbbd01a6dd024a52d3f178a6d5f07/src/codec/SkHdrAgtm.cpp). It prefers positive MaxCLL, then mastering-display maximum luminance, then 1,000 nits. It uses the video output's frame metadata, which mpv merges with stream metadata, and excludes renderer peak detection and MaxFALL. A PQ peak reported as exactly 10,000 nits with no corroborating metadata is indistinguishable from mpv's inferred nominal peak and is treated as unspecified.
+
+The existing decoder and renderer handle sample range and the Y′CbCr matrix. In `gpu-next`, a cached 64³ conversion LUT takes the resulting nonlinear RGB and replaces libplacebo's source-to-target color map. It linearizes, applies one gain to all three channels in BT.2020, and converts to the reported SDR target gamut and transfer function. It does not read back frames, transcode the video, or use a separate video overlay. The options and LUT are updated after the renderer reports a change; mpv's normal mapping can be visible briefly while a new LUT is prepared.
+
+Open **Custom Mapping** to override source peak, HDR reference white, and highlight compression. **Chrome default (RWTMO)** switches back without losing the manual values; **Reset to Chrome defaults** clears them. These controls do not affect SDR videos, HDR passthrough, or Smooth Playback's file generation. Dolby Vision, custom SMPTE ST 2094-50/AGTM curves, and targets with unknown or unhandled color profiles are outside this path.
+
+On Linux with libmpv 0.41, the [render test](tests/hdr-tone-mapping.py) checks the PQ ramp and saturated swatches, HLG, metadata fallback, the manual controls, and SDR and PQ-output bypasses. Against GPU-composited Chrome 158.0.8127.88, the seven neutral PQ samples matched within two 8-bit sRGB codes per channel. The seven saturated swatches matched the scalar RWTMO reference within two codes on this setup, but differed from Chrome by up to 19 codes in one channel. Coffee does not reproduce Chrome's full color pipeline pixel for pixel.
+
+**Video info** shows the actual decoder, display target, and dropped frames. Choosing a GPU cannot accelerate a codec that it does not support. The default rendering mode switches to lighter scaling and disables renderer peak detection for 4K at 50 fps or above. HDR presentation still depends on the GPU, driver, and display.
 
 ## Artwork and license
 

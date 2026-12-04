@@ -19,6 +19,7 @@ mod seek_preview;
 mod slideshow;
 mod state;
 mod subtitles;
+mod tone_mapping;
 mod ui;
 mod updates;
 
@@ -387,6 +388,9 @@ struct App {
     context_anchor: Option<(i32, i32)>,
     scroll: usize,
     hdr: Hdr,
+    mapping: tone_mapping::Controls,
+    tone_renderer: tone_mapping::Renderer,
+    tone_ready: bool,
     devices: Devices,
     decoder: DecodeChoice,
     render_mode: RenderMode,
@@ -842,6 +846,15 @@ impl App {
             self.fast_render = fast;
         }
         Ok(())
+    }
+
+    fn update_tone_mapping(&mut self) -> Result<(), String> {
+        let signal = if self.tone_ready && self.live.is_none() {
+            self.media.tone_signal
+        } else {
+            None
+        };
+        self.tone_renderer.update(&self.mpv, signal, self.mapping)
     }
 
     fn open_files(&mut self, files: impl IntoIterator<Item = String>, mode: OpenMode) {
@@ -1849,7 +1862,10 @@ impl App {
                     self.scroll = 0;
                     return;
                 }
-                if matches!(self.menu, Some(Menu::Decoder | Menu::Rendering)) {
+                if matches!(
+                    self.menu,
+                    Some(Menu::Decoder | Menu::Rendering | Menu::Mapping)
+                ) {
                     self.menu = Some(Menu::Playback);
                     self.scroll = 0;
                     return;
@@ -2175,9 +2191,29 @@ impl App {
                     }
                 })
             }
-            Action::Hdr(mode) => mode.apply(&self.mpv).map(|()| {
-                self.hdr = mode;
-            }),
+            Action::Hdr(mode) => self
+                .tone_renderer
+                .update(&self.mpv, None, self.mapping)
+                .and_then(|()| mode.apply(&self.mpv))
+                .map(|()| {
+                    self.hdr = mode;
+                    // The renderer will report its new target after a redraw.
+                    self.media.tone_signal = None;
+                }),
+            Action::CustomMapping(enabled) => {
+                self.mapping.custom = enabled;
+                self.update_tone_mapping()
+            }
+            Action::MappingStep(setting, step) => {
+                if let Some(next) = self.mapping.step(setting, step) {
+                    self.mapping = next;
+                }
+                self.update_tone_mapping()
+            }
+            Action::ResetMapping => {
+                self.mapping = tone_mapping::Controls::default();
+                self.update_tone_mapping()
+            }
             Action::Decode(choice) => {
                 if self.timing.reverse {
                     self.note("Switch to forward playback to change the video decoder.");
@@ -2450,6 +2486,10 @@ impl App {
         match event {
             Event::Shutdown => return false,
             Event::Start(id) => {
+                self.tone_ready = false;
+                if let Err(error) = self.update_tone_mapping() {
+                    self.note(error);
+                }
                 self.active_file = Some(id);
                 self.stream_progress = None;
                 self.reported_stream_end = None;
@@ -2509,6 +2549,7 @@ impl App {
                     self.photo_switch = None;
                 }
                 self.pending_click = None;
+                self.tone_ready = true;
                 self.refresh_media();
                 if self.timing.resume_supported
                     || matches!(self.media.kind, Kind::Video | Kind::Music)
@@ -2834,6 +2875,9 @@ impl App {
                 self.refresh_media();
                 last_metadata = Instant::now();
             }
+            if let Err(error) = self.update_tone_mapping() {
+                self.note(error);
+            }
             let timing = Timings::read(&self.mpv);
             if let Some(watch) = &mut self.watch
                 && watch.arriving()
@@ -3087,6 +3131,7 @@ impl App {
                 context_anchor: self.context_anchor,
                 scroll: self.scroll,
                 hdr: self.hdr,
+                mapping: self.mapping,
                 devices: &self.devices.decoders,
                 decoder: self.decoder,
                 render_mode: self.render_mode,
@@ -3319,6 +3364,9 @@ fn entry(
         context_anchor: None,
         scroll: 0,
         hdr: Hdr::Auto,
+        mapping: tone_mapping::Controls::default(),
+        tone_renderer: tone_mapping::Renderer::default(),
+        tone_ready: false,
         devices,
         decoder,
         render_mode: RenderMode::Auto,

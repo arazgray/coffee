@@ -269,6 +269,7 @@ pub struct Media {
     pub index: Option<usize>,
     pub source_range: String,
     pub output_range: String,
+    pub tone_signal: Option<crate::tone_mapping::Signal>,
     pub decoder: String,
     pub software_av1: bool,
     pub high_rate_4k: bool,
@@ -405,6 +406,9 @@ impl Media {
         let fps = fps.map_or_else(|| "Not reported".into(), |n| format!("{n:.2} fps"));
         let source_range = range(&source["gamma"]);
         let output_range = range(&target["gamma"]);
+        let tone_signal = (kind == Kind::Video)
+            .then(|| crate::tone_mapping::Signal::read(mpv, video, &target))
+            .flatten();
         let hwdec = string(&mpv.get("hwdec-current"));
         let software_av1 = hwdec == "no" && video["codec"].as_str() == Some("av1");
         let decoder = match hwdec.as_str() {
@@ -489,6 +493,7 @@ impl Media {
             index,
             source_range,
             output_range,
+            tone_signal,
             decoder,
             software_av1,
             high_rate_4k,
