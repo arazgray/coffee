@@ -1466,7 +1466,8 @@ fn photo_editor(f: &mut Frame, v: View<'_>, editor: &Editor) {
             } else if pencil {
                 format!(
                     "Pencil · {} · {} px · Drag to draw",
-                    photo_edit::COLORS[editor.color].0, editor.width
+                    photo_edit::COLORS[editor.color].0,
+                    editor.width
                 )
             } else {
                 format!(
