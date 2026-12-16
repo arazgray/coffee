@@ -2,11 +2,12 @@ use crate::{
     fonts::Catalog,
     gpu::{DecodeChoice, DecoderGpu},
     history::Bookmark,
+    photo_edit::{self, Edit, Editor, Tool},
     prepare::{Method, Status},
     scale::{PERCENT, pixels},
     slideshow::{self, Transition},
     state::{
-        Chapter, DelayTrack, Hdr, Kind, Media, PhotoZoom, RenderMode, Step, SyncDelay,
+        Chapter, DelayTrack, Hdr, Kind, Media, PhotoZoom, RenderMode, RepeatMode, Step, SyncDelay,
         display_name, is_stream, time,
     },
     subtitles::{CaptionStyle, Direction, ENCODINGS, Encoding},
@@ -109,6 +110,9 @@ pub enum Action {
     PlayPrepared,
     PlayOriginal,
     PhotoZoom(PhotoZoom),
+    EditPhoto,
+    CopyPhoto,
+    PhotoEdit(Edit),
     SlideshowMusic,
     ClearSlideshowMusic,
     SlideshowTransition(Transition),
@@ -117,7 +121,7 @@ pub enum Action {
     StopSlideshow,
     Skip(i32),
     Seek(f64),
-    RepeatOne,
+    Repeat,
     Volume(i32),
     SetVolume(u8),
     Mute,
@@ -249,6 +253,7 @@ pub struct Frame {
     panel_start: Option<usize>,
     row_hits: Option<(usize, usize)>,
     pub menu_scroll: Option<(usize, usize)>,
+    pub edit_bounds: Option<photo_edit::Bounds>,
 }
 
 impl Frame {
@@ -265,6 +270,7 @@ impl Frame {
             panel_start: None,
             row_hits: None,
             menu_scroll: None,
+            edit_bounds: None,
         }
     }
     pub fn osd(&self) -> &str {
@@ -327,11 +333,11 @@ impl Frame {
         else {
             return;
         };
-        let update_tip;
+        let dynamic_tip;
         let label: &str = match action {
             Action::Update => {
-                update_tip = update_label(v.update);
-                &update_tip
+                dynamic_tip = update_label(v.update);
+                &dynamic_tip
             }
             Action::Play if v.paused => "Play · Space / K",
             Action::Play => "Pause · Space / K",
@@ -341,7 +347,25 @@ impl Frame {
             Action::Next => "Next item · ]",
             Action::Skip(-10) => "Back 10 seconds · ←",
             Action::Skip(10) => "Forward 10 seconds · →",
-            Action::RepeatOne => "Repeat current item",
+            Action::Repeat => {
+                dynamic_tip = format!(
+                    "{} · Click for {}",
+                    v.repeat.label(),
+                    v.repeat.next().label().to_lowercase()
+                );
+                &dynamic_tip
+            }
+            Action::EditPhoto => "Edit photo",
+            Action::PhotoEdit(Edit::Tool(Tool::Crop)) => "Crop",
+            Action::PhotoEdit(Edit::Tool(Tool::Pencil)) => "Pencil",
+            Action::PhotoEdit(Edit::RotateLeft) => "Rotate left",
+            Action::PhotoEdit(Edit::RotateRight) => "Rotate right",
+            Action::PhotoEdit(Edit::FlipHorizontal) => "Flip horizontally",
+            Action::PhotoEdit(Edit::FlipVertical) => "Flip vertically",
+            Action::PhotoEdit(Edit::Close) => "Close photo editor",
+            Action::PhotoEdit(Edit::Copy) => "Copy image",
+            Action::PhotoEdit(Edit::Save) => "Save a PNG copy",
+            Action::PhotoEdit(Edit::Color(index)) => photo_edit::COLORS[*index].0,
             Action::Mute if v.muted => "Unmute · M",
             Action::Mute => "Mute · M",
             Action::Fullscreen if v.fullscreen => "Exit fullscreen · Esc",
@@ -358,7 +382,7 @@ impl Frame {
         };
         let width = (label.chars().count() as i32 * 7 + 16).min(v.w - 12);
         let x = (rect.x + (rect.w - width) / 2).clamp(6, v.w - width - 6);
-        let y = if rect.y > v.h / 2 {
+        let y = if rect.y > v.h / 2 || (v.editor.is_some() && rect.y >= 28) {
             rect.y - 27
         } else {
             rect.y + rect.h + 4
@@ -663,12 +687,13 @@ pub struct View<'a> {
     pub slideshow_playing: bool,
     pub slideshow_settings: slideshow::Settings,
     pub slideshow_music: Option<&'a str>,
-    pub picking_music: bool,
+    pub picking_file: bool,
     pub stream: Option<StreamView<'a>>,
     pub resume: Option<f64>,
     pub paused: bool,
     pub muted: bool,
-    pub repeat_one: bool,
+    pub repeat: RepeatMode,
+    pub editor: Option<&'a Editor>,
     pub fullscreen: bool,
     pub native_titlebar: bool,
     pub resize_grips: bool,
@@ -804,6 +829,11 @@ pub fn draw(mut v: View<'_>) -> Frame {
         .context_anchor
         .map(|point| floor(f.layout.logical_point(point)));
     let (w, h) = (v.w, v.h);
+    if let Some(editor) = v.editor {
+        photo_editor(&mut f, v, editor);
+        f.focus_ring(v.focus);
+        return f;
+    }
     if w < 120 || h < 120 {
         return f;
     }
@@ -1220,6 +1250,23 @@ fn loading_bar(f: &mut Frame, v: View<'_>, elapsed: Duration) {
 }
 
 fn photo_actions(f: &mut Frame, v: View<'_>) {
+    if v.media.kind == Kind::Image && !v.slideshow_playing && v.opening.is_none() {
+        let y = if v.w < 190 { 131 } else { 57 };
+        if v.w >= 344 {
+            f.labeled_button(
+                Rect::new(13, y, 74, 32),
+                "Edit",
+                (Some("Pencil"), None),
+                v,
+                (false, true),
+                Action::EditPhoto,
+            );
+        } else {
+            let r = Rect::new(13, y, 34, 32);
+            f.rect(r, 6, PANEL, 0);
+            f.icon_button(r, "Pencil", v, false, true, Action::EditPhoto);
+        }
+    }
     if (v.live_available && !v.slideshow_playing) || v.live_playing {
         f.labeled_button(
             Rect::new(v.w - 102, 57, 89, 32),
@@ -1255,6 +1302,195 @@ fn photo_actions(f: &mut Frame, v: View<'_>) {
                 Action::Menu(Menu::Slideshow)
             },
         );
+    }
+}
+
+fn photo_editor(f: &mut Frame, v: View<'_>, editor: &Editor) {
+    let enabled = !editor.saving && !v.picking_file && !editor.confirm_close;
+    let can_export = enabled && editor.crop_size().is_none();
+    let controls = [
+        ("Crop", Edit::Tool(Tool::Crop)),
+        ("Pencil", Edit::Tool(Tool::Pencil)),
+        ("RotateCcw", Edit::RotateLeft),
+        ("RotateCw", Edit::RotateRight),
+        ("FlipHorizontal2", Edit::FlipHorizontal),
+        ("FlipVertical2", Edit::FlipVertical),
+        ("Copy", Edit::Copy),
+        ("X", Edit::Close),
+    ];
+    let save_width = if v.w >= 360 { 86 } else { 34 };
+    let columns = ((v.w - 16 - save_width - 4) / 35).clamp(1, controls.len() as i32);
+    let tools_end = 8 + (controls.len() as i32 + columns - 1) / columns * 35;
+    let pencil = editor.tool == Some(Tool::Pencil);
+    let split = v.w < 312;
+    let color_cols = ((v.w - 16) / 26).clamp(1, 6);
+    let color_rows = (6 + color_cols - 1) / color_cols;
+    let width_cols = ((v.w - 16) / 35).clamp(1, 4);
+    let width_rows = (4 + width_cols - 1) / width_cols;
+    let header = tools_end
+        + if pencil {
+            if split {
+                color_rows * 28 + width_rows * 28
+            } else {
+                28
+            }
+        } else {
+            0
+        };
+    let footer = (v.h - 43).max(0);
+    let (iw, ih) = editor.size();
+    let mut image = Rect::new(0, 0, 0, 0);
+    if v.w > 24 && footer > header + 14 {
+        let room = (v.w - 20, footer - header - 12);
+        let scale = (f64::from(room.0) / f64::from(iw)).min(f64::from(room.1) / f64::from(ih));
+        let iw = (f64::from(iw) * scale).round().max(1.0) as i32;
+        let ih = (f64::from(ih) * scale).round().max(1.0) as i32;
+        image = Rect::new((v.w - iw) / 2, header + 6 + (room.1 - ih) / 2, iw, ih);
+        f.edit_bounds = Some(f.layout.physical_rect(image));
+    }
+    for rect in [
+        Rect::new(0, 0, v.w, image.y),
+        Rect::new(0, image.y, image.x, image.h),
+        Rect::new(image.x + image.w, image.y, v.w - image.x - image.w, image.h),
+        Rect::new(0, image.y + image.h, v.w, v.h - image.y - image.h),
+    ] {
+        f.rect(rect, 0, "0C0B0A", 0);
+    }
+    f.rect(Rect::new(0, 0, v.w, header), 0, BAR, 0);
+    f.rect(Rect::new(0, footer, v.w, 43), 0, BAR, 0);
+    for (i, (icon, edit)) in controls.into_iter().enumerate() {
+        let i = i as i32;
+        let active = matches!(edit, Edit::Tool(tool) if Some(tool) == editor.tool);
+        f.icon_button(
+            Rect::new(8 + (i % columns) * 35, 8 + (i / columns) * 35, 32, 30),
+            icon,
+            v,
+            active,
+            enabled && (edit != Edit::Copy || can_export),
+            Action::PhotoEdit(edit),
+        );
+    }
+    let save = Rect::new(v.w - 8 - save_width, 8, save_width, 30);
+    if save_width > 34 {
+        f.labeled_button(
+            save,
+            "Save copy",
+            (Some("Save"), None),
+            v,
+            (can_export, can_export),
+            Action::PhotoEdit(Edit::Save),
+        );
+    } else {
+        f.icon_button(
+            save,
+            "Save",
+            v,
+            can_export,
+            can_export,
+            Action::PhotoEdit(Edit::Save),
+        );
+    }
+    if pencil {
+        for (index, (_, color, _)) in photo_edit::COLORS.iter().enumerate() {
+            let i = index as i32;
+            let r = Rect::new(
+                8 + i % color_cols * 26,
+                tools_end + i / color_cols * 28,
+                24,
+                24,
+            );
+            let highlight = index == editor.color || (r.contains(v.mouse) && enabled);
+            f.rect(r, 6, if highlight { ACCENT } else { LINE }, 0);
+            f.rect(Rect::new(r.x + 3, r.y + 3, 18, 18), 4, color, 0);
+            if enabled {
+                f.hit(r, Action::PhotoEdit(Edit::Color(index)));
+            }
+        }
+        let (left, y) = if split {
+            (8, tools_end + color_rows * 28)
+        } else {
+            (168, tools_end)
+        };
+        for (i, width) in photo_edit::WIDTHS.into_iter().enumerate() {
+            let i = i as i32;
+            f.button(
+                Rect::new(left + i % width_cols * 35, y + i / width_cols * 28, 33, 24),
+                &format!("{width}px"),
+                v,
+                (width == editor.width, enabled),
+                Action::PhotoEdit(Edit::Width(width)),
+            );
+        }
+    }
+    if editor.confirm_close {
+        let half = (v.w - 22) / 2;
+        f.button(
+            Rect::new(8, footer + 6, half, 30),
+            "Keep editing",
+            v,
+            (true, true),
+            Action::PhotoEdit(Edit::KeepEditing),
+        );
+        f.button(
+            Rect::new(14 + half, footer + 6, half, 30),
+            "Discard edits",
+            v,
+            (false, true),
+            Action::PhotoEdit(Edit::Close),
+        );
+    } else {
+        let crop = editor.crop_size();
+        let mut space = v.w - 20;
+        if crop.is_some() {
+            let width = 102.min(space);
+            f.button(
+                Rect::new(v.w - width - 8, footer + 6, width, 30),
+                "Apply crop",
+                v,
+                (enabled, enabled),
+                Action::PhotoEdit(Edit::ApplyCrop),
+            );
+            space -= width + 6;
+        }
+        if space >= 35 {
+            let status = if editor.saving {
+                "Saving PNG…".into()
+            } else if v.picking_file {
+                "Choose where to save the PNG…".into()
+            } else if !v.toast.is_empty() {
+                v.toast.to_owned()
+            } else if let Some((w, h)) = crop {
+                format!("{w} × {h} · Crop selection")
+            } else if editor.tool == Some(Tool::Crop) {
+                "Drag to select the area to keep".into()
+            } else if pencil {
+                format!(
+                    "Pencil · {} · {} px · Drag to draw",
+                    photo_edit::COLORS[editor.color].0, editor.width
+                )
+            } else {
+                format!(
+                    "{iw} × {ih}{}",
+                    if editor.changed {
+                        " · Unsaved edits"
+                    } else {
+                        ""
+                    }
+                )
+            };
+            f.text(
+                10,
+                footer + 13,
+                12,
+                7,
+                MUTED,
+                false,
+                &shorten(&status, (space / 7) as usize),
+            );
+        }
+    }
+    if v.tooltips {
+        f.tooltip(v);
     }
 }
 
@@ -1855,12 +2091,17 @@ fn bottom(f: &mut Frame, v: View<'_>) {
     let (index, total) = v
         .photo_position
         .unwrap_or((v.media.index.unwrap_or(0), v.media.playlist.len()));
+    let repeat = if image || v.live_playing {
+        RepeatMode::Off
+    } else {
+        v.repeat
+    };
     f.icon_button(
         Rect::new(x, row, 32, 32),
         "SkipBack",
         v,
         false,
-        !none && index > 0,
+        !none && repeat.adjacent(index, total, -1).is_some(),
         Action::Previous,
     );
     f.icon_button(
@@ -1868,7 +2109,7 @@ fn bottom(f: &mut Frame, v: View<'_>) {
         "SkipForward",
         v,
         false,
-        !none && index + 1 < total,
+        !none && repeat.adjacent(index, total, 1).is_some(),
         Action::Next,
     );
     if image {
@@ -1908,14 +2149,7 @@ fn bottom(f: &mut Frame, v: View<'_>) {
         } else {
             x + 66
         };
-        f.icon_button(
-            Rect::new(repeat_left, row, 34, 32),
-            "Repeat1",
-            v,
-            v.repeat_one,
-            !none && !v.live_playing,
-            Action::RepeatOne,
-        );
+        repeat_button(f, v, repeat_left, row, none);
         let volume_left = repeat_left + 35;
         f.icon_button(
             Rect::new(volume_left, row, 35, 32),
@@ -2027,8 +2261,9 @@ fn compact_video_controls(f: &mut Frame, v: View<'_>, row: i32, none: bool) {
             action,
         );
     }
+    repeat_button(f, v, 44, row, none);
     f.icon_button(
-        Rect::new(45, row, 32, 32),
+        Rect::new(79, row, 32, 32),
         if v.muted || v.volume == 0.0 {
             "VolumeX"
         } else {
@@ -2040,7 +2275,7 @@ fn compact_video_controls(f: &mut Frame, v: View<'_>, row: i32, none: bool) {
         Action::Mute,
     );
     let edge = if right_row == row { start } else { v.w - 6 };
-    let left = 82;
+    let left = 116;
     let space = edge - left;
     let slider = if space >= 112 {
         (space - 81).min(60)
@@ -2081,6 +2316,21 @@ fn compact_video_controls(f: &mut Frame, v: View<'_>, row: i32, none: bool) {
             &shorten(&label, ((edge - x) / 6).max(5) as usize),
         );
     }
+}
+
+fn repeat_button(f: &mut Frame, v: View<'_>, x: i32, y: i32, none: bool) {
+    f.icon_button(
+        Rect::new(x, y, 34, 32),
+        if v.repeat == RepeatMode::One {
+            "Repeat1"
+        } else {
+            "Repeat"
+        },
+        v,
+        v.repeat != RepeatMode::Off,
+        !none && !v.live_playing,
+        Action::Repeat,
+    );
 }
 
 fn photo_zoom(f: &mut Frame, v: View<'_>, x: i32, y: i32) {
@@ -2268,21 +2518,27 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
         }
         Menu::More => {
             let index = v.media.index.unwrap_or_default();
-            if index > 0 {
+            if v.repeat
+                .adjacent(index, v.media.playlist.len(), -1)
+                .is_some()
+            {
                 rows.push(row("Previous item · [", Action::Previous));
             }
-            if index + 1 < v.media.playlist.len() {
+            if v.repeat
+                .adjacent(index, v.media.playlist.len(), 1)
+                .is_some()
+            {
                 rows.push(row("Next item · ]", Action::Next));
             }
             if v.seekable && v.resume.is_none() {
                 rows.push(row("Back 10 seconds · ←", Action::Skip(-10)));
                 rows.push(row("Forward 10 seconds · →", Action::Skip(10)));
             }
-            if matches!(v.media.kind, Kind::Video | Kind::Music) {
+            if matches!(v.media.kind, Kind::Video | Kind::Music) && !v.live_playing {
                 rows.push(selected(
-                    "Repeat current item",
-                    Action::RepeatOne,
-                    v.repeat_one,
+                    v.repeat.label(),
+                    Action::Repeat,
+                    v.repeat != RepeatMode::Off,
                 ));
                 rows.push(row("Audio tracks", Action::Menu(Menu::Audio)));
             }
@@ -2377,12 +2633,12 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
                 || "No music selected".to_owned(),
                 |path| display_name(path),
             )));
-            rows.push(if v.picking_music {
+            rows.push(if v.picking_file {
                 note("Choosing music…")
             } else {
                 row("Open music…", Action::SlideshowMusic)
             });
-            if v.slideshow_music.is_some() && !v.picking_music {
+            if v.slideshow_music.is_some() && !v.picking_file {
                 rows.push(row("Remove music", Action::ClearSlideshowMusic));
             }
             "SLIDESHOW"
@@ -2408,12 +2664,18 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
             "TIME PER PHOTO"
         }
         Menu::Context => {
-            let playback = if v.paused { "Play" } else { "Pause" };
-            rows.push(if matches!(v.media.kind, Kind::Video | Kind::Music) {
-                row(playback, Action::Play)
+            let image = v.media.kind == Kind::Image && v.opening.is_none();
+            if image {
+                rows.push(row("Copy image", Action::CopyPhoto));
+                rows.push(row("Edit photo…", Action::EditPhoto));
             } else {
-                note("Play / Pause")
-            });
+                let playback = if v.paused { "Play" } else { "Pause" };
+                rows.push(if matches!(v.media.kind, Kind::Video | Kind::Music) {
+                    row(playback, Action::Play)
+                } else {
+                    note("Play / Pause")
+                });
+            }
             rows.push(if v.media.containing_folder().is_some() {
                 row("Open containing folder", Action::OpenContainingFolder)
             } else {
@@ -2425,7 +2687,7 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
                 note("Show in playlist")
             });
             rows.push(row("Quit", Action::Quit));
-            "PLAYBACK"
+            if image { "PHOTO" } else { "PLAYBACK" }
         }
         Menu::Playlist => {
             for (i, item) in v.media.playlist.iter().enumerate() {
@@ -2925,7 +3187,7 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
             "Play",
             (Some("Play"), None),
             v,
-            (!v.picking_music, !v.picking_music),
+            (!v.picking_file, !v.picking_file),
             Action::StartSlideshow,
         );
     } else if menu == Menu::Playlist {
@@ -3201,7 +3463,7 @@ mod tests {
         for menu in [Menu::SlideshowTransition, Menu::SlideshowTime] {
             assert!(frame.hits.iter().any(|(_, a)| *a == Action::Menu(menu)));
         }
-        v.picking_music = true;
+        v.picking_file = true;
         let frame = draw(v);
         assert!(!frame.hits.iter().any(|(_, a)| *a == Action::StartSlideshow));
     }
@@ -3293,12 +3555,13 @@ mod tests {
             slideshow_playing: false,
             slideshow_settings: slideshow::Settings::default(),
             slideshow_music: None,
-            picking_music: false,
+            picking_file: false,
             stream: None,
             resume: None,
             paused: false,
             muted: false,
-            repeat_one: false,
+            repeat: RepeatMode::Off,
+            editor: None,
             fullscreen: false,
             native_titlebar: false,
             resize_grips: false,
@@ -3542,31 +3805,79 @@ mod tests {
     }
 
     #[test]
-    fn repeat_one_is_left_of_volume_and_highlights_when_enabled() {
+    fn repeat_is_left_of_volume_and_distinguishes_all_modes() {
         for kind in [Kind::Video, Kind::Music] {
             let media = Media {
                 kind,
                 ..Media::default()
             };
             let mut view = video(&media);
-            for width in [1100, 810] {
+            for width in [1100, 810, 410, 250] {
                 view.w = width;
                 let off = draw(view);
-                let (repeat, _) = off
-                    .hits
-                    .iter()
-                    .find(|(_, a)| *a == Action::RepeatOne)
-                    .unwrap();
+                let (repeat, _) = off.hits.iter().find(|(_, a)| *a == Action::Repeat).unwrap();
                 let (volume, _) = off.hits.iter().find(|(_, a)| *a == Action::Mute).unwrap();
                 assert!(repeat.x + repeat.w <= volume.x);
                 assert_eq!(repeat.y, volume.y);
 
-                view.repeat_one = true;
-                assert_ne!(off.osd(), draw(view).osd());
-                view.repeat_one = false;
+                view.repeat = RepeatMode::One;
+                let one = draw(view);
+                view.repeat = RepeatMode::Playlist;
+                let playlist = draw(view);
+                assert_ne!(off.osd(), playlist.osd());
+                assert_ne!(one.osd(), playlist.osd());
+                view.repeat = RepeatMode::Off;
             }
             view.live_playing = true;
-            assert!(!draw(view).hits.iter().any(|(_, a)| *a == Action::RepeatOne));
+            assert!(!draw(view).hits.iter().any(|(_, a)| *a == Action::Repeat));
+        }
+    }
+
+    #[test]
+    fn photo_context_and_editor_expose_their_own_controls() {
+        let media = Media {
+            kind: Kind::Image,
+            ..Media::default()
+        };
+        let mut view = video(&media);
+        view.menu = Some(Menu::Context);
+        let frame = draw(view);
+        assert!(frame.focus_targets(false).contains(&Action::CopyPhoto));
+        assert!(frame.focus_targets(false).contains(&Action::EditPhoto));
+        assert!(!frame.focus_targets(false).contains(&Action::Repeat));
+
+        let mut editor = Editor::new(crate::engine::Snapshot {
+            width: 2,
+            height: 1,
+            bgra: vec![255; 8],
+        })
+        .unwrap();
+        editor.apply(Edit::Tool(Tool::Pencil)).unwrap();
+        view.menu = None;
+        view.editor = Some(&editor);
+        for width in [280, 1000] {
+            view.w = width;
+            let frame = draw(view);
+            let (x, y, w, h) = frame.edit_bounds.unwrap();
+            assert!(x >= 0 && y > 0 && x + w <= width && y + h < view.h);
+            let controls = frame.focus_targets(true);
+            for edit in [
+                Edit::Tool(Tool::Crop),
+                Edit::Tool(Tool::Pencil),
+                Edit::Color(5),
+                Edit::Width(64),
+                Edit::RotateRight,
+                Edit::RotateLeft,
+                Edit::FlipHorizontal,
+                Edit::FlipVertical,
+                Edit::Copy,
+                Edit::Save,
+                Edit::Close,
+            ] {
+                assert!(controls.contains(&Action::PhotoEdit(edit)));
+            }
+            assert!(!controls.contains(&Action::Next));
+            assert_eq!(frame.at((x + w / 2, y + h / 2)), Action::ClickStage);
         }
     }
 
@@ -3590,13 +3901,13 @@ mod tests {
         ] {
             assert!(controls.contains(&action));
         }
-        assert!(!controls.contains(&Action::RepeatOne));
+        assert!(controls.contains(&Action::Repeat));
         v.menu = Some(Menu::More);
-        v.focus = Some(&Action::RepeatOne);
+        v.focus = Some(&Action::Repeat);
         let menu = draw(v);
-        assert!(menu.focus_targets(false).contains(&Action::RepeatOne));
+        assert!(menu.focus_targets(false).contains(&Action::Repeat));
         assert!(!menu.focus_targets(true).contains(&Action::Mute));
-        v.repeat_one = true;
+        v.repeat = RepeatMode::Playlist;
         assert_ne!(menu.osd(), draw(v).osd());
     }
 

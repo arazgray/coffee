@@ -9,6 +9,7 @@ mod image_source;
 mod launch;
 mod library;
 mod midi;
+mod photo_edit;
 mod photo_transition;
 mod photos;
 mod platform;
@@ -27,12 +28,13 @@ use engine::{Engine, Event, PlaybackPosition, PointerEvent};
 use gpu::{DecodeChoice, Devices};
 use history::{History, Watch};
 use launch::{Mode as OpenMode, Request as OpenRequest};
+use photo_edit::{Edit, Editor};
 use photo_transition::PhotoTransition;
 use photos::{PanBounds, PhotoFolder};
 use slideshow::Transition;
 use state::{
-    Chapter, DelayTrack, Hdr, Kind, Media, PhotoZoom, RenderMode, Step, SyncDelay, display_name,
-    image_path, is_stream,
+    Chapter, DelayTrack, Hdr, Kind, Media, PhotoZoom, RenderMode, RepeatMode, Step, SyncDelay,
+    display_name, image_path, is_stream,
 };
 #[cfg(target_os = "linux")]
 use std::process::Command;
@@ -52,6 +54,7 @@ enum Picker {
     SlideshowMusic,
     Subtitles,
     Save,
+    SavePhoto,
     Load,
     Locate,
 }
@@ -64,6 +67,8 @@ enum Input {
     #[cfg(target_os = "macos")]
     Quit,
     Picked(Picker, Result<Vec<String>, String>),
+    PhotoSaved(Result<PathBuf, String>),
+    PhotoCopied(Option<arboard::Clipboard>, Result<(), String>),
     FontsLoaded(fonts::Catalog),
     UpdateChecked(Result<Option<updates::Update>, String>),
     UpdateProgress(u8),
@@ -74,7 +79,7 @@ enum Input {
 struct Timings {
     paused: bool,
     muted: bool,
-    repeat_one: bool,
+    repeat: RepeatMode,
     fullscreen: bool,
     maximized: bool,
     border: bool,
@@ -114,7 +119,7 @@ impl Timings {
         Self {
             paused: mpv.get("pause").as_bool().unwrap_or(true),
             muted: mpv.get("mute").as_bool().unwrap_or(false),
-            repeat_one: mpv.get("loop-file").as_str() == Some("inf"),
+            repeat: RepeatMode::read(mpv),
             fullscreen: mpv.get("fullscreen").as_bool().unwrap_or(false),
             maximized: mpv.get("window-maximized").as_bool().unwrap_or(false),
             border: mpv.get("border").as_bool().unwrap_or(false),
@@ -403,6 +408,9 @@ struct App {
     drag_origin: Option<(i32, i32)>,
     photo_drag: Option<PhotoDrag>,
     photo_pan: [f64; 2],
+    editor: Option<Editor>,
+    copying_photo: bool,
+    photo_clipboard: Option<arboard::Clipboard>,
     pending_click: Option<PendingClick>,
     last_volume: f64,
     picker: bool,
@@ -1420,10 +1428,12 @@ impl App {
         let Some(index) = current else {
             return;
         };
-        let next = (index as i64 + i64::from(direction))
-            .try_into()
-            .ok()
-            .filter(|i: &usize| *i < self.media.playlist.len());
+        let repeat = if self.media.kind == Kind::Image || self.live.is_some() {
+            RepeatMode::Off
+        } else {
+            self.timing.repeat
+        };
+        let next = repeat.adjacent(index, self.media.playlist.len(), direction);
         if let Some(index) = next {
             if let Err(error) = self.play_index(index) {
                 self.note(error);
@@ -1583,13 +1593,13 @@ impl App {
         let photo_id = queue.current.ok_or("No active photo")?;
         let index = queue.ids.len();
         // Retain the clip's final frame for the return blend. A Live Photo
-        // preview plays once even when Repeat One is enabled in the player.
+        // preview plays once, regardless of the player's repeat mode.
         self.mpv.command(&[
             "loadfile",
             &clip.to_string_lossy(),
             "append",
             "-1",
-            "keep-open=always,loop-file=no",
+            "keep-open=always,loop-file=no,loop-playlist=no",
         ])?;
         self.queue_snapshot = QueueSnapshot::read(&self.mpv);
         let clip_id = *self
@@ -1693,28 +1703,135 @@ impl App {
         }
     }
 
+    fn capture_photo(&self) -> Result<engine::Snapshot, String> {
+        if self.media.kind != Kind::Image
+            || self.photo_switch.is_some()
+            || self.opening.is_some()
+            || self.live.is_some()
+        {
+            return Err("Wait for the photo to finish loading.".into());
+        }
+        self.mpv
+            .photo_snapshot()
+            .ok_or_else(|| "Couldn’t capture the photo. It may be too large.".into())
+    }
+
+    fn open_photo_editor(&mut self) -> Result<(), String> {
+        self.menu = None;
+        let editor = Editor::new(self.capture_photo()?)?;
+        self.stop_slideshow();
+        self.clear_photo_transition();
+        self.photo_drag = None;
+        self.pending_click = None;
+        self.focus = None;
+        self.toast.0.clear();
+        self.editor = Some(editor);
+        Ok(())
+    }
+
+    fn copy_photo(&mut self) -> Result<(), String> {
+        self.menu = None;
+        if self.copying_photo {
+            return Ok(());
+        }
+        let source = match &self.editor {
+            Some(editor) => Ok(editor.pixels()),
+            None => self
+                .capture_photo()
+                .and_then(photo_edit::raster)
+                .map(std::sync::Arc::new),
+        }?;
+        self.copying_photo = true;
+        // Keep the X11/Wayland selection owner alive between copies, then
+        // let it hand off to the clipboard manager when the photo window exits.
+        let mut clipboard = self.photo_clipboard.take();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = photo_edit::copy(&mut clipboard, &source);
+            let _ = tx.send(Input::PhotoCopied(clipboard, result));
+        });
+        Ok(())
+    }
+
+    fn close_photo_editor(&mut self) {
+        self.editor = None;
+        self.focus = None;
+        self.pressed = None;
+        self.pending_click = None;
+        Editor::clear_overlay(&self.mpv);
+    }
+
+    fn edit_photo(&mut self, edit: Edit) -> Result<(), String> {
+        let Some(editor) = &mut self.editor else {
+            return Ok(());
+        };
+        if self.picker || editor.saving {
+            return Ok(());
+        }
+        if editor.confirm_close && !matches!(edit, Edit::Close | Edit::KeepEditing) {
+            return Ok(());
+        }
+        match edit {
+            Edit::Close if !editor.changed || editor.confirm_close => self.close_photo_editor(),
+            Edit::Close => {
+                editor.cancel_drag();
+                editor.confirm_close = true;
+                self.focus = None;
+            }
+            Edit::KeepEditing => editor.confirm_close = false,
+            Edit::Save if editor.crop_size().is_none() => self.choose(Picker::SavePhoto),
+            Edit::Copy if editor.crop_size().is_none() => return self.copy_photo(),
+            _ => editor.apply(edit)?,
+        }
+        Ok(())
+    }
+
     fn choose(&mut self, picker: Picker) {
         if self.picker {
             return;
         }
         self.picker = true;
         let tx = self.tx.clone();
+        let photo = (picker == Picker::SavePhoto).then(|| Path::new(&self.media.path));
+        let name = photo.map(photo_edit::suggested_name);
         let recent = self
             .relink
             .as_ref()
             .filter(|_| picker == Picker::Locate)
             .and_then(|request| Path::new(&request.source).parent())
+            .or_else(|| photo.and_then(Path::parent))
             .filter(|path| path.is_dir())
             .map(Path::to_owned)
             .unwrap_or_else(|| self.recent.clone());
         thread::spawn(move || {
-            let response = platform::pick(picker, &recent);
+            let response = platform::pick(picker, &recent, name.as_deref());
             let _ = tx.send(Input::Picked(picker, response));
         });
     }
 
     fn receive(&mut self, input: Input) {
         match input {
+            Input::PhotoCopied(clipboard, result) => {
+                self.copying_photo = false;
+                self.photo_clipboard = clipboard;
+                self.note(
+                    result.map_or_else(|error| error, |()| "Image copied to clipboard.".into()),
+                );
+            }
+            Input::PhotoSaved(result) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.saving = false;
+                    if result.is_ok() {
+                        editor.changed = false;
+                    }
+                }
+                match result {
+                    Ok(path) => {
+                        self.note(format!("Saved {}", display_name(&path.to_string_lossy())))
+                    }
+                    Err(error) => self.note(error),
+                }
+            }
             Input::FontsLoaded(catalog) => self.fonts = catalog,
             Input::UpdateChecked(Ok(update)) => {
                 if self.update_progress.is_none() {
@@ -1822,6 +1939,18 @@ impl App {
                             Err(e) => self.note(e),
                         }
                     }
+                    Picker::SavePhoto => {
+                        if let Some(editor) = &mut self.editor {
+                            editor.saving = true;
+                            let pixels = editor.pixels();
+                            let path = PathBuf::from(value);
+                            let tx = self.tx.clone();
+                            thread::spawn(move || {
+                                let _ = tx
+                                    .send(Input::PhotoSaved(photo_edit::save_copy(&path, &pixels)));
+                            });
+                        }
+                    }
                     Picker::Load => match library::load(Path::new(value)) {
                         Ok(playlist) => {
                             self.open_files(playlist.files, OpenMode::Replace(playlist.current))
@@ -1835,7 +1964,15 @@ impl App {
 
     fn action(&mut self, action: Action) {
         self.hovered = Instant::now();
+        if self.editor.is_some()
+            && !matches!(action, Action::PhotoEdit(_) | Action::Escape | Action::Quit)
+        {
+            return;
+        }
         let result = match action {
+            Action::EditPhoto => self.open_photo_editor(),
+            Action::CopyPhoto => self.copy_photo(),
+            Action::PhotoEdit(edit) => self.edit_photo(edit),
             Action::Update => {
                 self.start_update();
                 return;
@@ -1847,6 +1984,18 @@ impl App {
             Action::Escape => {
                 self.focus = None;
                 self.keyboard_mode = false;
+                if let Some(editor) = &mut self.editor {
+                    if !self.picker && !editor.saving {
+                        if editor.confirm_close {
+                            editor.confirm_close = false;
+                        } else if !editor.cancel_crop()
+                            && let Err(error) = self.edit_photo(Edit::Close)
+                        {
+                            self.note(error);
+                        }
+                    }
+                    return;
+                }
                 if self.opening.is_some() && self.menu.is_none() && self.stream.is_none() {
                     if let Err(error) = self.cancel_open() {
                         self.note(error);
@@ -2102,10 +2251,13 @@ impl App {
                 self.mpv
                     .command(&["seek", &(part * 100.0).to_string(), "absolute-percent"])
             }
-            Action::RepeatOne => {
+            Action::Repeat => {
                 if matches!(self.media.kind, Kind::Video | Kind::Music) && self.live.is_none() {
-                    self.mpv
-                        .command(&["cycle-values", "loop-file", "no", "inf"])
+                    let mode = RepeatMode::read(&self.mpv).next();
+                    mode.apply(&self.mpv).map(|()| {
+                        self.timing.repeat = mode;
+                        self.note(mode.label());
+                    })
                 } else {
                     Ok(())
                 }
@@ -2412,6 +2564,48 @@ impl App {
                 .as_ref()
                 .map_or(Action::ClickStage, |f| f.at(point))
         });
+        if let Some(editor) = &mut self.editor {
+            let point = mouse.zip(self.frame.as_ref().and_then(|frame| frame.edit_bounds));
+            match event {
+                PointerEvent::Down => {
+                    self.pending_click = None;
+                    if target == Some(Action::ClickStage)
+                        && !self.picker
+                        && point.is_some_and(|(point, bounds)| editor.begin(point, bounds))
+                    {
+                        self.focus = None;
+                        self.pressed = None;
+                    } else {
+                        self.pressed = target;
+                    }
+                }
+                PointerEvent::Up if editor.dragging() => {
+                    if let Some((point, bounds)) = point {
+                        editor.drag(point, bounds);
+                    }
+                    editor.cancel_drag();
+                    self.pressed = None;
+                }
+                PointerEvent::Up => {
+                    if let Some(down @ Action::PhotoEdit(_)) = self.pressed.take()
+                        && target == Some(down.clone())
+                        && let Some(point) = mouse
+                    {
+                        self.click(down, point);
+                    }
+                }
+                PointerEvent::Click => {
+                    if let (Some(action @ Action::PhotoEdit(_)), Some(point)) = (target, mouse) {
+                        self.click(action, point);
+                    }
+                }
+                PointerEvent::Cancel => {
+                    self.pressed = None;
+                    editor.cancel_drag();
+                }
+            }
+            return;
+        }
         match event {
             PointerEvent::Down => {
                 self.photo_drag = None;
@@ -2486,6 +2680,9 @@ impl App {
         match event {
             Event::Shutdown => return false,
             Event::Start(id) => {
+                if self.editor.is_some() {
+                    self.close_photo_editor();
+                }
                 self.tone_ready = false;
                 if let Err(error) = self.update_tone_mapping() {
                     self.note(error);
@@ -2776,6 +2973,9 @@ impl App {
                 }
                 let action = match name.as_str() {
                     "context" => {
+                        if self.editor.is_some() || self.picker {
+                            return true;
+                        }
                         if let Some(point) = mouse_position(&self.mpv) {
                             self.hovered = Instant::now();
                             self.context_anchor = Some(point);
@@ -2826,6 +3026,7 @@ impl App {
                 || self.controls.active(Instant::now())
                 || self.dragging_volume()
                 || self.photo_drag.is_some()
+                || self.editor.as_ref().is_some_and(Editor::dragging)
                 || self.seek_preview.hovering()
             {
                 Duration::from_millis(16)
@@ -2939,6 +3140,16 @@ impl App {
             let resize = timing.dimensions != self.timing.dimensions;
             let backing_scale = timing.backing_scale;
             let rescale = backing_scale != self.timing.backing_scale;
+            if let Some(editor) = &mut self.editor {
+                if resize || rescale {
+                    editor.cancel_drag();
+                } else if let Some((point, bounds)) = timing
+                    .mouse
+                    .zip(self.frame.as_ref().and_then(|frame| frame.edit_bounds))
+                {
+                    editor.drag(point, bounds);
+                }
+            }
             if timing.mouse.is_some() && timing.mouse != self.timing.mouse {
                 let now = Instant::now();
                 self.hovered = now;
@@ -3098,7 +3309,7 @@ impl App {
                 slideshow_playing: self.slideshow.is_some(),
                 slideshow_settings: self.slideshow_settings,
                 slideshow_music: self.slideshow_music.as_deref(),
-                picking_music: self.picker,
+                picking_file: self.picker,
                 stream: self.stream.as_ref().map(|input| ui::StreamView {
                     before: &input.text[..input.cursor],
                     after: &input.text[input.cursor..],
@@ -3110,7 +3321,8 @@ impl App {
                 resume: self.resume_offer(),
                 paused: self.timing.paused,
                 muted: self.timing.muted,
-                repeat_one: self.timing.repeat_one,
+                repeat: self.timing.repeat,
+                editor: self.editor.as_ref(),
                 fullscreen: self.timing.fullscreen,
                 native_titlebar: (wayland || cfg!(any(windows, target_os = "macos")))
                     && self.timing.border,
@@ -3154,6 +3366,9 @@ impl App {
                     ""
                 },
             });
+            if let Some(editor) = &mut self.editor {
+                editor.render(&self.mpv, frame.edit_bounds);
+            }
             if let Some(end) = self.focus_after_scroll.take() {
                 let targets = frame.focus_targets(false);
                 self.focus = if end { targets.last() } else { targets.first() }.cloned();
@@ -3379,6 +3594,9 @@ fn entry(
         drag_origin: None,
         photo_drag: None,
         photo_pan: [0.0; 2],
+        editor: None,
+        copying_photo: false,
+        photo_clipboard: None,
         pending_click: None,
         last_volume: 100.0,
         picker: false,

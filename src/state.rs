@@ -565,3 +565,68 @@ mod tests {
         assert!(RenderMode::Fast.fast(false));
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    One,
+    Playlist,
+}
+
+impl RepeatMode {
+    pub fn read(mpv: &crate::engine::Engine) -> Self {
+        if mpv.get("loop-file").as_str() == Some("inf") {
+            Self::One
+        } else if mpv.get("loop-playlist").as_str() == Some("inf") {
+            Self::Playlist
+        } else {
+            Self::Off
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::One,
+            Self::One => Self::Playlist,
+            Self::Playlist => Self::Off,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Repeat off",
+            Self::One => "Repeat one",
+            Self::Playlist => "Repeat playlist",
+        }
+    }
+
+    pub fn apply(self, mpv: &crate::engine::Engine) -> Result<(), String> {
+        // Disable the other type of loop before starting a new one.
+        match self {
+            Self::One => {
+                mpv.set("loop-playlist", "no")?;
+                mpv.set("loop-file", "inf")
+            }
+            _ => {
+                mpv.set("loop-file", "no")?;
+                mpv.set(
+                    "loop-playlist",
+                    if self == Self::Playlist { "inf" } else { "no" },
+                )
+            }
+        }
+    }
+
+    pub fn adjacent(self, index: usize, total: usize, direction: i32) -> Option<usize> {
+        if index >= total {
+            return None;
+        }
+        index
+            .checked_add_signed(direction as isize)
+            .filter(|&next| next < total)
+            .or_else(|| {
+                (self == Self::Playlist && total > 1)
+                    .then(|| if direction < 0 { total - 1 } else { 0 })
+            })
+    }
+}

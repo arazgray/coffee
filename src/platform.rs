@@ -24,12 +24,36 @@ fn picker_filter(picker: crate::Picker) -> (&'static str, Vec<&'static str>) {
         SlideshowMusic => ("Audio files", AUDIO_EXTENSIONS.split_whitespace().collect()),
         Subtitles => ("Subtitle files", vec!["srt", "vtt", "ass", "ssa", "sub"]),
         Save => ("Coffee playlists", vec!["json"]),
+        SavePhoto => ("PNG image", vec!["png"]),
         Load => ("Playlists", vec!["json", "m3u", "m3u8", "xspf", "pls"]),
     }
 }
 
+fn save_picker(
+    picker: crate::Picker,
+    name: Option<&str>,
+) -> Option<(&'static str, &str, &'static str)> {
+    match picker {
+        crate::Picker::Save => Some((
+            "Save playlist · Coffee",
+            "Playlist.coffee.json",
+            "*.coffee.json|Coffee playlists",
+        )),
+        crate::Picker::SavePhoto => Some((
+            "Save a photo copy · Coffee",
+            name.unwrap_or("Photo-edited.png"),
+            "*.png|PNG image",
+        )),
+        _ => None,
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-pub fn pick(picker: crate::Picker, recent: &std::path::Path) -> Result<Vec<String>, String> {
+pub fn pick(
+    picker: crate::Picker,
+    recent: &std::path::Path,
+    name: Option<&str>,
+) -> Result<Vec<String>, String> {
     use crate::Picker::*;
     let (label, extensions) = picker_filter(picker);
     let base = rfd::FileDialog::new()
@@ -42,10 +66,13 @@ pub fn pick(picker: crate::Picker, recent: &std::path::Path) -> Result<Vec<Strin
         .add_filter(label, &extensions);
     let paths = match picker {
         Files | Add => base.add_filter("All files", &["*"]).pick_files(),
-        Save => base
-            .set_file_name("Playlist.coffee.json")
-            .save_file()
-            .map(|path| vec![path]),
+        Save | SavePhoto => {
+            let (title, filename, _) = save_picker(picker, name).unwrap();
+            base.set_title(title)
+                .set_file_name(filename)
+                .save_file()
+                .map(|path| vec![path])
+        }
         Locate | SlideshowMusic => base
             .add_filter("All files", &["*"])
             .pick_file()
@@ -60,26 +87,34 @@ pub fn pick(picker: crate::Picker, recent: &std::path::Path) -> Result<Vec<Strin
 }
 
 #[cfg(target_os = "linux")]
-pub fn pick(picker: crate::Picker, recent: &std::path::Path) -> Result<Vec<String>, String> {
+pub fn pick(
+    picker: crate::Picker,
+    recent: &std::path::Path,
+    name: Option<&str>,
+) -> Result<Vec<String>, String> {
     let kde = env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| {
         desktop
             .split(':')
             .any(|name| name.eq_ignore_ascii_case("kde"))
     });
-    if kde && let Ok(paths) = kdialog_pick(picker, recent) {
+    if kde && let Ok(paths) = kdialog_pick(picker, recent, name) {
         return Ok(paths);
     }
-    portal_pick(picker, recent).or_else(|portal_error| {
+    portal_pick(picker, recent, name).or_else(|portal_error| {
         if kde {
             Err(portal_error)
         } else {
-            kdialog_pick(picker, recent).map_err(|_| portal_error)
+            kdialog_pick(picker, recent, name).map_err(|_| portal_error)
         }
     })
 }
 
 #[cfg(target_os = "linux")]
-fn portal_pick(picker: crate::Picker, recent: &std::path::Path) -> Result<Vec<String>, String> {
+fn portal_pick(
+    picker: crate::Picker,
+    recent: &std::path::Path,
+    name: Option<&str>,
+) -> Result<Vec<String>, String> {
     use crate::Picker::*;
     use ashpd::{
         Error,
@@ -96,10 +131,10 @@ fn portal_pick(picker: crate::Picker, recent: &std::path::Path) -> Result<Vec<St
         });
     let recent = recent.is_dir().then_some(recent);
     let choices = pollster::block_on(async {
-        if picker == Save {
+        if let Some((title, filename, _)) = save_picker(picker, name) {
             SaveFileRequest::default()
-                .title("Save playlist · Coffee")
-                .current_name("Playlist.coffee.json")
+                .title(title)
+                .current_name(filename)
                 .filter(filter)
                 .current_folder::<&std::path::Path>(recent)?
                 .send()
@@ -139,7 +174,11 @@ fn portal_pick(picker: crate::Picker, recent: &std::path::Path) -> Result<Vec<St
 }
 
 #[cfg(target_os = "linux")]
-fn kdialog_pick(picker: crate::Picker, recent: &std::path::Path) -> Result<Vec<String>, String> {
+fn kdialog_pick(
+    picker: crate::Picker,
+    recent: &std::path::Path,
+    name: Option<&str>,
+) -> Result<Vec<String>, String> {
     use crate::Picker::*;
     let (label, extensions) = picker_filter(picker);
     let patterns = extensions
@@ -152,11 +191,12 @@ fn kdialog_pick(picker: crate::Picker, recent: &std::path::Path) -> Result<Vec<S
     if multi {
         dialog.args(["--multiple", "--separate-output"]);
     }
-    if picker == Save {
+    if let Some((title, filename, filter)) = save_picker(picker, name) {
         dialog
+            .args(["--title", title])
             .arg("--getsavefilename")
-            .arg(recent.join("Playlist.coffee.json"))
-            .arg("*.coffee.json|Coffee playlists");
+            .arg(recent.join(filename))
+            .arg(filter);
     } else {
         dialog
             .arg("--getopenfilename")

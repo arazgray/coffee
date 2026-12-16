@@ -280,6 +280,13 @@ const SNAPSHOT_ARGS: [*const c_char; 4] = [
     c"bgra".as_ptr(),
     ptr::null(),
 ];
+const PHOTO_SNAPSHOT_ARGS: [*const c_char; 4] = [
+    c"screenshot-raw".as_ptr(),
+    c"video".as_ptr(),
+    c"bgra".as_ptr(),
+    ptr::null(),
+];
+const MAX_PHOTO_PIXELS: u64 = 64 * 1024 * 1024;
 
 impl Engine {
     pub fn create(
@@ -571,14 +578,31 @@ impl Engine {
         }
         // Capture the complete presentation area (including letterboxing)
         // without the UI. The new frame is still rendered by the same VO.
+        self.capture(&SNAPSHOT_ARGS, 16 * 1024 * 1024)
+    }
+
+    pub fn photo_snapshot(&self) -> Option<Snapshot> {
+        let dimensions = self.get("video-params");
+        let pixels = dimensions["dw"]
+            .as_u64()?
+            .checked_mul(dimensions["dh"].as_u64()?)?;
+        if pixels == 0 || pixels > MAX_PHOTO_PIXELS {
+            return None;
+        }
+        // The unscaled video capture applies the displayed orientation but
+        // excludes pan, zoom, letterboxing, and the on-screen controls.
+        self.capture(&PHOTO_SNAPSHOT_ARGS, MAX_PHOTO_PIXELS as usize)
+    }
+
+    fn capture(&self, args: &[*const c_char; 4], max_pixels: usize) -> Option<Snapshot> {
         let mut out = Node {
             data: NodeData { int64: 0 },
             format: 0,
         };
-        if unsafe { (self.api.command_ret)(self.handle, SNAPSHOT_ARGS.as_ptr(), &mut out) } < 0 {
+        if unsafe { (self.api.command_ret)(self.handle, args.as_ptr(), &mut out) } < 0 {
             return None;
         }
-        let snapshot = unsafe { copy_snapshot(&out) };
+        let snapshot = unsafe { copy_snapshot(&out, max_pixels) };
         unsafe { (self.api.free_node_contents)(&mut out) };
         snapshot
     }
@@ -834,7 +858,7 @@ impl Engine {
     }
 }
 
-unsafe fn copy_snapshot(node: &Node) -> Option<Snapshot> {
+unsafe fn copy_snapshot(node: &Node, max_pixels: usize) -> Option<Snapshot> {
     if node.format != 8 {
         return None;
     }
@@ -867,7 +891,7 @@ unsafe fn copy_snapshot(node: &Node) -> Option<Snapshot> {
             .checked_mul(height.checked_sub(1)?)?
             .checked_add(row)?;
         if length == 0
-            || length > 64 * 1024 * 1024
+            || length / 4 > max_pixels
             || stride < row
             || required > data.size
             || data.data.is_null()
@@ -875,7 +899,8 @@ unsafe fn copy_snapshot(node: &Node) -> Option<Snapshot> {
             return None;
         }
         let src = slice::from_raw_parts(data.data, required);
-        let mut bgra = Vec::with_capacity(length);
+        let mut bgra = Vec::new();
+        bgra.try_reserve_exact(length).ok()?;
         for y in 0..height {
             bgra.extend_from_slice(&src[y * stride..y * stride + row]);
         }

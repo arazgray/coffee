@@ -118,13 +118,25 @@ class Player:
 
     def click(self, text):
         match = wait(lambda: self.label(text), f"Missing HUD label: {text}")
+        self.click_pos(int(match[1]), int(match[2]))
+
+    def click_pos(self, x, y, button=0):
         w, h = map(int, self.ass().splitlines()[0].split())
         size = self.get("osd-dimensions")
-        x = round(int(match[1]) * size["w"] / w)
-        y = round(int(match[2]) * size["h"] / h)
+        x = round(x * size["w"] / w)
+        y = round(y * size["h"] / h)
         self.call("mouse", x, y)
         time.sleep(.10)
-        self.call("mouse", x, y, 0)
+        self.call("mouse", x, y, button)
+
+    def drag(self, x1, y1, x2, y2):
+        self.call("mouse", x1, y1)
+        time.sleep(.10)
+        self.call("keydown", "MBTN_LEFT")
+        time.sleep(.10)
+        self.call("mouse", x2, y2)
+        time.sleep(.10)
+        self.call("keyup", "MBTN_LEFT")
 
     def open(self, path):
         self.call("loadfile", str(path), "replace")
@@ -215,11 +227,95 @@ def check_slideshow(player, root, trace):
     print("Verified Fade, Slide and None, 1- and 3-second photo timing, looping, and saved settings.")
 
 
+def check_repeat(player, fixture, root):
+    first, second = root / "Repeat A.mp4", root / "Repeat B.mp4"
+    for path in (first, second):
+        path.write_bytes(fixture.read_bytes())
+    with player(first, second) as app:
+        assert app.get("playlist-count") == 2
+        app.set("pause", True)
+        w, h = map(int, app.ass().splitlines()[0].split())
+        # The repeat button is just left of volume in both layouts.
+        repeat = (190, h - 25) if w >= 680 else (61, h - (25 if w >= 280 else 57))
+
+        def near_end():
+            app.seek(29.70)
+            app.set("pause", False)
+
+        app.click_pos(*repeat)
+        wait(lambda: app.get("loop-file") == "inf", "Repeat one did not enable")
+        near_end()
+        wait(lambda: app.get("path") == str(first) and app.get("time-pos") < 1.5,
+             "Repeat one did not replay the first item")
+        app.click_pos(*repeat)
+        wait(lambda: app.get("loop-playlist") == "inf" and app.get("loop-file") is False,
+             "Repeat playlist did not enable exclusively")
+        near_end()
+        wait(lambda: app.get("path") == str(second) and app.get("time-pos") < 1.5,
+             "Repeat playlist did not advance")
+        near_end()
+        wait(lambda: app.get("path") == str(first) and app.get("time-pos") < 1.5,
+             "Repeat playlist did not wrap")
+        app.click_pos(*repeat)
+        wait(lambda: app.get("loop-playlist") is False, "Repeat did not turn off")
+    print("Verified repeat one, repeat playlist advancement and wrap, and repeat off.")
+
+
+def check_photo_editor(player, root, preview):
+    source = root / "Edit me.png"
+    output = root / "Edited copy.png"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=white:s=240x160",
+                    "-frames:v", "1", "-threads", "1", source], check=True)
+    original = source.read_bytes()
+    with player(source, wait_for_media=False, locate=output) as app:
+        wait(lambda: app.get("video-params") and app.label("Edit"), "Photo did not open")
+        app.click_pos(145, 145, 2)
+        app.click("Copy image")
+        wait(lambda: "Image copied to" in app.ass(), "Copying the photo failed")
+        app.click("Edit")
+        wait(preview.is_file, "Photo editor did not render")
+        x, y, w, h = map(int, preview.read_text().split())
+        app.click_pos(24, 22)  # Crop
+        wait(lambda: app.label("Drag to select the area to keep"), "Crop tool did not open")
+        app.drag(x + w // 4, y + h // 4, x + w * 3 // 4, y + h * 3 // 4)
+        app.click("Apply crop")
+        wait(lambda: "120 × 80" in app.ass(), "Crop did not update the photo")
+        app.click_pos(129, 22)  # Rotate right
+        wait(lambda: "80 × 120" in app.ass(), "Rotate did not swap the dimensions")
+        for x in (164, 199):   # Flip horizontally, then vertically
+            stamp = preview.stat().st_mtime_ns
+            app.click_pos(x, 22)
+            wait(lambda: preview.stat().st_mtime_ns != stamp, "Flip did not change the preview")
+        app.click_pos(59, 22)   # Pencil
+        app.click("32px")
+        wait(lambda: "Pencil · Red · 32 px" in app.ass(), "Pencil width did not change")
+        app.click_pos(150, 55)  # Blue swatch
+        wait(lambda: "Pencil · Blue · 32 px" in app.ass(), "Pencil color did not change")
+        x, y, w, h = map(int, preview.read_text().split())
+        stamp = preview.stat().st_mtime_ns
+        app.drag(x + w // 4, y + h // 2, x + w * 3 // 4, y + h // 2)
+        wait(lambda: preview.stat().st_mtime_ns != stamp, "Pencil did not change the preview")
+        app.click("Save copy")
+        wait(output.is_file, "Edited photo was not saved")
+        assert source.read_bytes() == original, "The original image was changed"
+        rgba = subprocess.check_output(["ffmpeg", "-v", "error", "-i", output, "-frames:v", "1",
+                                        "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+        assert len(rgba) == 80 * 120 * 4
+        center = (60 * 80 + 40) * 4
+        assert rgba[center:center + 4] == bytes((76, 148, 255, 255)), (
+            "The blue marker was not saved at the center", list(rgba[center:center + 4]),
+            "number of blue pixels", rgba.count(bytes((76, 148, 255, 255))),
+            "number of red pixels", rgba.count(bytes((240, 68, 82, 255))))
+        assert all(channel > 245 for channel in rgba[:4])
+    print("Verified photo context-menu copy, crop, rotate, flip, pencil, and PNG export.")
+
+
 def main(executable, probe):
     # libmpv IPC needs a short pathname, independently of the workspace path.
     with tempfile.TemporaryDirectory(prefix="coffee-history-") as name:
         root = Path(name)
-        ipc, overlay, trace = root / "mpv.sock", root / "overlay", root / "transitions"
+        ipc, overlay, trace, preview = (root / name for name in
+                                        ("mpv.sock", "overlay", "transitions", "editor"))
         state = root / "state"
         saved = state / "coffee" / "playback-history.json"
         config = {"XDG_RUNTIME_DIR": name, "XDG_STATE_HOME": str(state),
@@ -227,7 +323,8 @@ def main(executable, probe):
                    "XDG_CONFIG_HOME": str(root / "config"), "COFFEE_LIBMPV": probe,
                    "XDG_CACHE_HOME": str(root / "cache"),
                    "COFFEE_TEST_IPC": str(ipc), "COFFEE_TEST_OSD": str(overlay),
-                   "COFFEE_TEST_PHOTO_TRANSITIONS": str(trace)}
+                   "COFFEE_TEST_PHOTO_TRANSITIONS": str(trace),
+                   "COFFEE_TEST_PHOTO_EDITOR": str(preview)}
         a, b, c, remember, recover = (root / entry for entry in
                                       ("Local clip.mp4", "remote.mp4", "next.mp4", "Remember.mp4", "recover.mp4"))
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=320x180:r=30:d=30",
@@ -309,6 +406,11 @@ def main(executable, probe):
             return {mark["source"]: mark["seconds"] for mark in json.loads(saved.read_text())["positions"]}
 
         try:
+            check_repeat(player, a, root)
+            check_photo_editor(player, root, preview)
+            if os.environ.get("COFFEE_TEST_FEATURES_ONLY") == "1":
+                return
+
             with player(a) as app:
                 app.seek(8.4)
                 app.open(remote)
@@ -353,6 +455,12 @@ def main(executable, probe):
                 app.resume("Resume from 0:11", 11.5)
                 app.seek(17.2)
                 app.call("keypress", "p")
+                wait(lambda: app.label("Automatic HDR"), "Playback settings did not open")
+                for _ in range(12):
+                    if app.label("Up to 8 Mbps"):
+                        break
+                    app.call("keypress", "WHEEL_DOWN")
+                    time.sleep(.06)
                 app.click("Up to 8 Mbps")
                 wait(lambda: "Loading media" not in app.ass()
                      and str(app.get("hls-bitrate")) == "8000000"

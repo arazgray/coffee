@@ -29,6 +29,17 @@ int mpv_command(void *ctx, const char **args) {
         }
     }
     int result = command(ctx, args);
+    const char *editor = getenv("COFFEE_TEST_PHOTO_EDITOR");
+    if (result >= 0 && editor && !strcmp(args[0], "overlay-add") && !strcmp(args[1], "4")) {
+        char staging[512];
+        snprintf(staging, sizeof(staging), "%s.tmp", editor);
+        FILE *out = fopen(staging, "w");
+        if (out) {
+            fprintf(out, "%s %s %s %s\n", args[2], args[3], args[10], args[11]);
+            fclose(out);
+            rename(staging, editor);
+        }
+    }
     const char *trace = getenv("COFFEE_TEST_PHOTO_TRANSITIONS");
     if (result >= 0 && trace && args[1] && !strcmp(args[1], "1")) {
         if (!strcmp(args[0], "overlay-add") && args[4][0] == '&') {
