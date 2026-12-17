@@ -242,20 +242,21 @@ def check_repeat(player, fixture, root):
             app.seek(29.70)
             app.set("pause", False)
 
+        def at_start(path):
+            return (app.get("path") == str(path)
+                    and (position := app.get("time-pos")) is not None and position < 1.5)
+
         app.click_pos(*repeat)
         wait(lambda: app.get("loop-file") == "inf", "Repeat one did not enable")
         near_end()
-        wait(lambda: app.get("path") == str(first) and app.get("time-pos") < 1.5,
-             "Repeat one did not replay the first item")
+        wait(lambda: at_start(first), "Repeat one did not replay the first item")
         app.click_pos(*repeat)
         wait(lambda: app.get("loop-playlist") == "inf" and app.get("loop-file") is False,
              "Repeat playlist did not enable exclusively")
         near_end()
-        wait(lambda: app.get("path") == str(second) and app.get("time-pos") < 1.5,
-             "Repeat playlist did not advance")
+        wait(lambda: at_start(second), "Repeat playlist did not advance")
         near_end()
-        wait(lambda: app.get("path") == str(first) and app.get("time-pos") < 1.5,
-             "Repeat playlist did not wrap")
+        wait(lambda: at_start(first), "Repeat playlist did not wrap")
         app.click_pos(*repeat)
         wait(lambda: app.get("loop-playlist") is False, "Repeat did not turn off")
     print("Verified repeat one, repeat playlist advancement and wrap, and repeat off.")
