@@ -1,13 +1,19 @@
-name: Build Coffee packages
+name: Stage Coffee 1.17 release assets
 
 on:
   workflow_dispatch:
+    inputs:
+      intel:
+        description: Build and include the Intel macOS package
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 jobs:
   linux:
+    if: ${{ false }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -47,6 +53,7 @@ jobs:
           if-no-files-found: error
 
   windows:
+    if: ${{ false }}
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v6
@@ -110,21 +117,36 @@ jobs:
           compression-level: 0
 
   macos:
+    if: ${{ inputs.intel }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
-            arch: arm64
           - runner: macos-15-intel
             arch: x86_64
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: 705a16573be7db343d292f291e0c5aded44bfc30
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked
       - run: cargo build --locked --release
-      - run: brew install mpv libheif
+      - name: Install the Intel bottles used to test Coffee 1.16
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_FROM_API: '1'
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+        run: |
+          set -euo pipefail
+          core="$(brew --repository)/Library/Taps/homebrew/homebrew-core"
+          mkdir -p "$core"
+          git -C "$core" init
+          git -C "$core" fetch --depth=1 https://github.com/Homebrew/homebrew-core.git ecddef0bc668f1c358077ab7b07528ee046356fb
+          git -C "$core" checkout --detach FETCH_HEAD
+          brew install --force-bottle mpv libheif
       - run: sh packaging/macos.sh
       - name: Decode media with Coffee.app
         run: |
@@ -160,4 +182,93 @@ jobs:
         with:
           name: macos-${{ matrix.arch }}
           path: dist/*
+          if-no-files-found: error
+
+  stage:
+    needs: macos
+    if: ${{ always() && (needs.macos.result == 'success' || !inputs.intel) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: write
+    env:
+      TAG: v1.17
+      BUILD: '49920275994'
+      SOURCE: 705a16573be7db343d292f291e0c5aded44bfc30
+      INTEL: ${{ inputs.intel }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - name: Verify the package build and the release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh run view "$BUILD" --json headSha --jq .headSha)" = "$SOURCE"
+          test -n "$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$TAG\" and .draft and .target_commitish == \"$SOURCE\") | .id")"
+      - uses: actions/download-artifact@v6
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.BUILD }}
+          path: original-builds
+      - if: ${{ inputs.intel }}
+        uses: actions/download-artifact@v6
+        with:
+          name: macos-x86_64
+          path: intel-build
+      - name: Verify and upload packages and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir assets
+          for name in linux-aarch64 linux-x86_64 macos-arm64 windows-x86_64; do
+            mv original-builds/"$name"/* assets/
+          done
+          if [ "$INTEL" = true ]; then
+            mv intel-build/* assets/
+          fi
+          cd assets
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, plistlib, re, zipfile
+          readme = Path("../README.md").read_text().split("## Download\n")[1].split("## Install\n")[0]
+          expected = set(re.findall(r"/releases/download/v1\.17/([^\s)]+)", readme))
+          expected.remove("SHA256SUMS.txt")
+          if os.environ["INTEL"] != "true":
+              expected.remove("coffee-1.17.0-macos-x86_64.zip")
+          assert {p.name for p in Path.cwd().iterdir()} == expected
+          for path in Path.cwd().glob("*.zip"):
+              with zipfile.ZipFile(path) as archive:
+                  assert archive.testzip() is None, path
+                  if "-macos-" in path.name:
+                      plist = plistlib.loads(archive.read("Coffee.app/Contents/Info.plist"))
+                      assert plist["CFBundleShortVersionString"] == "1.17.0", path
+                  elif "-runtime-sources" in path.name:
+                      manifest = archive.read("MSYS2-packages.txt").decode()
+                      sources = set(re.findall(r"/([^/\s]+\.src\.tar\.zst)", manifest))
+                      assert len(sources) > 10 and sources <= set(archive.namelist()), path
+                  else:
+                      assert {"Coffee.exe", "ffmpeg.exe", "libmpv-2.dll", "libheif.dll"} <= set(archive.namelist()), path
+          PY
+          sha256sum -- * > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt .
+          sha256sum --check SHA256SUMS.txt
+          release_id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$TAG\" and .draft and .target_commitish == \"$SOURCE\") | .id")
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100" --jq '.[].name' | sort > ../draft-names
+          find . -maxdepth 1 -type f -printf '%f\n' | sort > ../expected-names
+          mapfile -t missing < <(comm -23 ../expected-names ../draft-names)
+          if ((${#missing[@]})); then
+            gh release upload "$TAG" "${missing[@]}"
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100" \
+            --jq '.[] | select(.state == "uploaded") | (.name + " " + .digest)' | sort > ../uploaded
+          sha256sum -- * | awk '{print $2 " sha256:" $1}' | sort > ../expected
+          diff -u ../expected ../uploaded
+      - uses: actions/upload-artifact@v6
+        with:
+          name: verified-release-checksums
+          path: assets/SHA256SUMS.txt
           if-no-files-found: error
