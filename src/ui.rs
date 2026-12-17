@@ -363,7 +363,8 @@ impl Frame {
             Action::PhotoEdit(Edit::FlipHorizontal) => "Flip horizontally",
             Action::PhotoEdit(Edit::FlipVertical) => "Flip vertically",
             Action::PhotoEdit(Edit::Close) => "Close photo editor",
-            Action::PhotoEdit(Edit::Copy) => "Copy image",
+            Action::PhotoEdit(Edit::Copy) if cfg!(target_os = "macos") => "Copy image · Cmd+C",
+            Action::PhotoEdit(Edit::Copy) => "Copy image · Ctrl+C",
             Action::PhotoEdit(Edit::Save) => "Save a PNG copy",
             Action::PhotoEdit(Edit::Color(index)) => photo_edit::COLORS[*index].0,
             Action::Mute if v.muted => "Unmute · M",
@@ -2956,6 +2957,11 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
                 "[ / ]  —  Previous or next item",
                 "↑ / ↓  —  Volume",
                 "Enter / F  —  Fullscreen",
+                if cfg!(target_os = "macos") {
+                    "Cmd+C  —  Copy photo"
+                } else {
+                    "Ctrl+C  —  Copy photo"
+                },
                 if cfg!(target_os = "macos") {
                     "O / Cmd+O  —  Open files"
                 } else {

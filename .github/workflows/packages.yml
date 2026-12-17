@@ -124,7 +124,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked
       - run: cargo build --locked --release
-      - run: brew install mpv libheif
+      - if: ${{ matrix.arch == 'arm64' }}
+        run: brew install mpv libheif
+      - if: ${{ matrix.arch == 'x86_64' }}
+        name: Install verified Intel Homebrew bottles
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_FROM_API: '1'
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+        run: |
+          # Current Homebrew formulae no longer ship Intel macOS bottles.
+          core="$(brew --repository)/Library/Taps/homebrew/homebrew-core"
+          mkdir -p "$core"
+          git -C "$core" init
+          git -C "$core" fetch --depth=1 https://github.com/Homebrew/homebrew-core.git ecddef0bc668f1c358077ab7b07528ee046356fb
+          git -C "$core" checkout --detach FETCH_HEAD
+          brew install --force-bottle mpv libheif
       - run: sh packaging/macos.sh
       - name: Decode media with Coffee.app
         run: |

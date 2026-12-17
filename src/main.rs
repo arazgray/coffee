@@ -1781,6 +1781,7 @@ impl App {
             Edit::KeepEditing => editor.confirm_close = false,
             Edit::Save if editor.crop_size().is_none() => self.choose(Picker::SavePhoto),
             Edit::Copy if editor.crop_size().is_none() => return self.copy_photo(),
+            Edit::Save | Edit::Copy => {}
             _ => editor.apply(edit)?,
         }
         Ok(())
@@ -2994,6 +2995,18 @@ impl App {
                     "volume-down" | "wheel-down" => Action::Volume(-5),
                     "mute" => Action::Mute,
                     "captions" => Action::ToggleSubtitles,
+                    "copy-photo"
+                        if self.media.kind == Kind::Image
+                            && self.stream.is_none()
+                            && self.menu != Some(Menu::SubtitleFont)
+                            && !self.picker =>
+                    {
+                        if self.editor.is_some() {
+                            Action::PhotoEdit(Edit::Copy)
+                        } else {
+                            Action::CopyPhoto
+                        }
+                    }
                     "open-files" => Action::OpenFiles,
                     "playlist" => Action::Menu(Menu::Playlist),
                     "chapters" => Action::Menu(Menu::Chapters),

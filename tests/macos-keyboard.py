@@ -92,9 +92,19 @@ with tempfile.TemporaryDirectory(prefix="coffee-keys-", dir="/tmp") as folder:
                 if prop == "pause":
                     set_("pause", True)
 
+            bindings = get("input-bindings")
+            assert any(entry["key"] == "Meta+c" and "copy-photo" in entry["cmd"] for entry in bindings)
+            # This probe uses vo=null, so substitute an observable command for
+            # photo capture while checking the native AppKit shortcut path.
+            set_("volume", 35)
+            mpv.call("keybind", "Meta+c", "set volume 71")
+            press(10, 8, "c", command=True)
+            wait(lambda: get("volume") == 71, "AppKit did not forward Command+C")
+            print("Command+C reached the player", flush=True)
+
             mpv.call("seek", 22.125, "absolute+exact")
             wait(lambda: not get("seeking") and near(22.125), "Final seek failed")
-            press(10, 31, "o", command=True)
+            press(11, 31, "o", command=True)
             wait(modal.is_file, "Command+O did not open the macOS file panel")
             print("Command+O opened the macOS file panel", flush=True)
             quit_app.touch()

@@ -398,7 +398,7 @@ fn mac_key_name(
         // Leave other system and menu shortcuts to Cocoa.
         if shift
             || control && command
-            || !matches!((control, chars), (_, "a" | "o" | "v") | (false, "q"))
+            || !matches!((control, chars), (_, "a" | "c" | "o" | "v") | (false, "q"))
         {
             return None;
         }
@@ -667,6 +667,8 @@ mod tests {
         assert_eq!(key(44, "?", true, false, false).as_deref(), Some("?"));
         assert_eq!(key(31, "ö", false, false, false).as_deref(), Some("ö"));
         assert_eq!(key(31, "o", false, false, true).as_deref(), Some("Meta+o"));
+        assert_eq!(key(8, "c", false, false, true).as_deref(), Some("Meta+c"));
+        assert_eq!(key(8, "c", false, true, false).as_deref(), Some("Ctrl+c"));
         assert_eq!(key(9, "v", false, true, false).as_deref(), Some("Ctrl+v"));
         assert_eq!(key(46, "m", false, false, true), None);
         assert_eq!(key(122, "\u{f704}", false, false, false), None);

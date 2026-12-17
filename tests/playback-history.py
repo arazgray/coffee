@@ -295,6 +295,8 @@ def check_photo_editor(player, root, preview):
         stamp = preview.stat().st_mtime_ns
         app.drag(x + w // 4, y + h // 2, x + w * 3 // 4, y + h // 2)
         wait(lambda: preview.stat().st_mtime_ns != stamp, "Pencil did not change the preview")
+        app.call("keypress", "Ctrl+c")
+        wait(lambda: app.label("Image copied to clipboard."), "Ctrl+C did not copy the edited photo")
         app.click("Save copy")
         wait(output.is_file, "Edited photo was not saved")
         assert source.read_bytes() == original, "The original image was changed"
@@ -307,7 +309,11 @@ def check_photo_editor(player, root, preview):
             "number of blue pixels", rgba.count(bytes((76, 148, 255, 255))),
             "number of red pixels", rgba.count(bytes((240, 68, 82, 255))))
         assert all(channel > 245 for channel in rgba[:4])
-    print("Verified photo context-menu copy, crop, rotate, flip, pencil, and PNG export.")
+    with player(source, wait_for_media=False) as app:
+        wait(lambda: app.get("video-params") and app.label("Edit"), "Photo did not reopen")
+        app.call("keypress", "Ctrl+c")
+        wait(lambda: "Image copied to" in app.ass(), "Ctrl+C did not copy the unedited photo")
+    print("Verified photo copy by context menu and keyboard, crop, rotate, flip, pencil, and PNG export.")
 
 
 def main(executable, probe):
