@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       intel:
-        description: Build and include the Intel macOS package
+        description: Include the verified Intel macOS package
         type: boolean
         default: true
 
@@ -117,7 +117,7 @@ jobs:
           compression-level: 0
 
   macos:
-    if: ${{ inputs.intel }}
+    if: ${{ false }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     strategy:
@@ -185,8 +185,6 @@ jobs:
           if-no-files-found: error
 
   stage:
-    needs: macos
-    if: ${{ always() && (needs.macos.result == 'success' || !inputs.intel) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     permissions:
@@ -195,6 +193,7 @@ jobs:
     env:
       TAG: v1.17
       BUILD: '49920275994'
+      INTEL_BUILD: '49976255272'
       SOURCE: 705a16573be7db343d292f291e0c5aded44bfc30
       INTEL: ${{ inputs.intel }}
     steps:
@@ -207,6 +206,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           test "$(gh run view "$BUILD" --json headSha --jq .headSha)" = "$SOURCE"
+          if [ "$INTEL" = true ]; then
+            test "$(gh run view "$INTEL_BUILD" --json jobs --jq '.jobs[] | select(.name | contains("macos-15-intel")) | .conclusion')" = success
+          fi
           test -n "$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$TAG\" and .draft and .target_commitish == \"$SOURCE\") | .id")"
       - uses: actions/download-artifact@v6
         with:
@@ -216,6 +218,8 @@ jobs:
       - if: ${{ inputs.intel }}
         uses: actions/download-artifact@v6
         with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.INTEL_BUILD }}
           name: macos-x86_64
           path: intel-build
       - name: Verify and upload packages and checksums
@@ -223,14 +227,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mkdir assets
+          mkdir release-files
           for name in linux-aarch64 linux-x86_64 macos-arm64 windows-x86_64; do
-            mv original-builds/"$name"/* assets/
+            mv original-builds/"$name"/* release-files/
           done
           if [ "$INTEL" = true ]; then
-            mv intel-build/* assets/
+            mv intel-build/* release-files/
           fi
-          cd assets
+          cd release-files
           python3 - <<'PY'
           from pathlib import Path
           import os, plistlib, re, zipfile
@@ -270,5 +274,5 @@ jobs:
       - uses: actions/upload-artifact@v6
         with:
           name: verified-release-checksums
-          path: assets/SHA256SUMS.txt
+          path: release-files/SHA256SUMS.txt
           if-no-files-found: error
