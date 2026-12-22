@@ -1,10 +1,15 @@
-name: Build Coffee packages
+name: Build and stage Coffee 1.18
 
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
+
+env:
+  SOURCE: aadedf5d76b043ec330e526dd2a5008dbc031570
+  TAG: v1.18
+  VERSION: 1.18.0
 
 jobs:
   linux:
@@ -19,6 +24,9 @@ jobs:
             arch: aarch64
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked
       - run: cargo build --locked --release
@@ -50,6 +58,9 @@ jobs:
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked
       - run: cargo build --locked --release
@@ -124,6 +135,9 @@ jobs:
             arch: x86_64
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked
       - run: cargo build --locked --release
@@ -178,4 +192,71 @@ jobs:
         with:
           name: macos-${{ matrix.arch }}
           path: dist/*
+          if-no-files-found: error
+
+  stage:
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v6
+        with:
+          path: builds
+      - name: Verify and upload the release downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release_id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$TAG\" and .draft and .target_commitish == \"$SOURCE\") | .id")
+          test -n "$release_id"
+          mkdir release-files
+          for name in linux-aarch64 linux-x86_64 macos-arm64 macos-x86_64 windows-x86_64; do
+            mv builds/"$name"/* release-files/
+          done
+          cd release-files
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, plistlib, re, zipfile
+          readme = Path("../README.md").read_text().split("## Download\n")[1].split("## Install\n")[0]
+          expected = set(re.findall(r"/releases/download/" + re.escape(os.environ["TAG"]) + r"/([^\s)]+)", readme))
+          expected.remove("SHA256SUMS.txt")
+          actual = {p.name for p in Path.cwd().iterdir()}
+          assert actual == expected, (actual, expected)
+          for path in Path.cwd().glob("*.zip"):
+              with zipfile.ZipFile(path) as archive:
+                  assert archive.testzip() is None, path
+                  if "-macos-" in path.name:
+                      plist = plistlib.loads(archive.read("Coffee.app/Contents/Info.plist"))
+                      assert plist["CFBundleShortVersionString"] == os.environ["VERSION"], path
+                  elif "-runtime-sources" in path.name:
+                      manifest = archive.read("MSYS2-packages.txt").decode()
+                      sources = set(re.findall(r"/([^/\s]+\.src\.tar\.zst)", manifest))
+                      assert len(sources) > 10 and sources <= set(archive.namelist()), path
+                  else:
+                      assert {"Coffee.exe", "ffmpeg.exe", "ffprobe.exe", "libmpv-2.dll", "libheif.dll"} <= set(archive.namelist()), path
+          PY
+          sha256sum -- * > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt .
+          sha256sum --check SHA256SUMS.txt
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100" --jq '.[].name' | sort > ../draft-names
+          find . -maxdepth 1 -type f -printf '%f\n' | sort > ../expected-names
+          mapfile -t missing < <(comm -23 ../expected-names ../draft-names)
+          if ((${#missing[@]})); then
+            gh release upload "$TAG" "${missing[@]}"
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100" \
+            --jq '.[] | select(.state == "uploaded") | (.name + " " + .digest)' | sort > ../uploaded
+          sha256sum -- * | awk '{print $2 " sha256:" $1}' | sort > ../expected
+          diff -u ../expected ../uploaded
+      - uses: actions/upload-artifact@v6
+        with:
+          name: verified-release-checksums
+          path: release-files/SHA256SUMS.txt
           if-no-files-found: error
