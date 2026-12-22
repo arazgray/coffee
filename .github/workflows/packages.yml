@@ -2,12 +2,17 @@ name: Build Coffee packages
 
 on:
   workflow_dispatch:
+    inputs:
+      apple_silicon_retry_ref:
+        description: Commit to rebuild on macOS 26 when the macOS 15 ARM runner is unavailable
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   linux:
+    if: ${{ inputs.apple_silicon_retry_ref == '' }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -47,6 +52,7 @@ jobs:
           if-no-files-found: error
 
   windows:
+    if: ${{ inputs.apple_silicon_retry_ref == '' }}
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v6
@@ -116,14 +122,14 @@ jobs:
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            arch: arm64
-          - runner: macos-15-intel
-            arch: x86_64
+      matrix: >-
+        ${{ fromJSON(inputs.apple_silicon_retry_ref != ''
+          && '{"include":[{"runner":"macos-26","arch":"arm64"}]}'
+          || '{"include":[{"runner":"macos-15","arch":"arm64"},{"runner":"macos-15-intel","arch":"x86_64"}]}') }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.apple_silicon_retry_ref || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked
       - run: cargo build --locked --release
