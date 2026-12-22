@@ -11,7 +11,7 @@ package_root="$work/pkg"
 
 install -Dm755 target/release/coffee "$package_root/usr/bin/coffee"
 install -Dm644 assets/coffee.desktop "$package_root/usr/share/applications/coffee.desktop"
-install -Dm644 assets/icon.png "$package_root/usr/share/icons/hicolor/512x512/apps/coffee.png"
+install -Dm644 assets/icon.png "$package_root/usr/share/icons/hicolor/512x512/apps/coffee-media-player.png"
 install -Dm644 LICENSE "$package_root/usr/share/doc/coffee/copyright"
 install -Dm644 assets/LUCIDE-LICENSE "$package_root/usr/share/doc/coffee/LUCIDE-LICENSE"
 deb_arch="$(dpkg --print-architecture)"

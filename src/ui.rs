@@ -902,7 +902,7 @@ pub fn draw(mut v: View<'_>) -> Frame {
             8,
             TEXT,
             true,
-            "No media open",
+            "Coffee",
         );
         f.text(
             w / 2,
@@ -3382,7 +3382,11 @@ mod tests {
         let media = Media::default();
         let mut v = video(&media);
         let idle = draw(v);
-        assert!(idle.osd().contains("No media open"));
+        assert!(idle.osd().lines().any(|line| line.ends_with("}Coffee")));
+        assert!(
+            idle.osd()
+                .contains("Drop videos, music, or images here to get started.")
+        );
         for action in [Action::OpenFiles, Action::OpenStream] {
             assert!(idle.hits.iter().any(|(_, target)| *target == action));
         }
@@ -3390,8 +3394,13 @@ mod tests {
         v.opening = Some(Duration::ZERO);
         let loading = draw(v);
         assert!(loading.osd().contains("Loading media…"));
-        for label in ["No media open", "Open Files", "Open Streams", "Open IPTV"] {
-            assert!(!loading.osd().contains(label));
+        for label in ["Coffee", "Open Files", "Open Streams", "Open IPTV"] {
+            assert!(
+                !loading
+                    .osd()
+                    .lines()
+                    .any(|line| line.rsplit_once('}').is_some_and(|(_, text)| text == label))
+            );
         }
         assert!(
             !loading

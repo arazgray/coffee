@@ -15,7 +15,7 @@ staged="$(mktemp "$prefix/bin/.coffee-install.XXXXXX")"
 trap 'rm -f -- "$staged"' EXIT
 install -m755 target/release/coffee "$staged"
 mv -f -- "$staged" "$binary"
-install -Dm644 assets/icon.png "$icons/coffee.png"
+install -Dm644 assets/icon.png "$icons/coffee-media-player.png"
 install -Dm644 LICENSE "$data/coffee/LICENSE"
 install -Dm644 assets/LUCIDE-LICENSE "$data/coffee/LUCIDE-LICENSE"
 mkdir -p "$apps"
@@ -27,7 +27,7 @@ Name=Coffee
 GenericName=Media Player
 Comment=Native Rust video, photo and music player
 Exec="$binary" %U
-Icon=coffee
+Icon=coffee-media-player
 Terminal=false
 StartupNotify=false
 StartupWMClass=coffee

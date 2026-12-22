@@ -620,7 +620,7 @@ def main(executable, probe):
                 loading = "Loading media…"
                 assert app.label(loading), "Opening a local file showed the empty screen first"
                 first_frame = app.ass()
-                assert not any(app.label(label) for label in ("Open Files", "Open Streams", "No media open"))
+                assert not any(app.label(label) for label in ("Open Files", "Open Streams", "Coffee"))
                 wait(lambda: app.ass() != first_frame, "The loading bar did not animate")
                 writer = wait(open_writer, "Coffee did not try to open the local file")
                 os.set_blocking(writer, True)
