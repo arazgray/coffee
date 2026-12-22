@@ -253,6 +253,7 @@ pub struct Frame {
     panel_style: bool,
     panel_start: Option<usize>,
     row_hits: Option<(usize, usize)>,
+    logo: Option<Rect>,
     pub menu_scroll: Option<(usize, usize)>,
     pub edit_bounds: Option<crate::crop::Bounds>,
 }
@@ -270,6 +271,7 @@ impl Frame {
             panel_style: false,
             panel_start: None,
             row_hits: None,
+            logo: None,
             menu_scroll: None,
             edit_bounds: None,
         }
@@ -279,6 +281,14 @@ impl Frame {
     }
     pub fn resolution(&self) -> (i32, i32) {
         self.layout.logical
+    }
+
+    pub fn logo_bounds(&self) -> Option<crate::crop::Bounds> {
+        self.logo.map(|rect| {
+            let (x, y, w, h) = self.layout.physical_rect(rect);
+            let size = w.min(h);
+            (x + (w - size) / 2, y + (h - size) / 2, size, size)
+        })
     }
 
     pub fn focus_targets(&self, tab: bool) -> Vec<Action> {
@@ -874,6 +884,17 @@ pub fn draw(mut v: View<'_>) -> Frame {
         } else {
             (h / 2 - pixels(24)).max(72)
         };
+        let logo_bottom = center - pixels(24);
+        let logo_size = (logo_bottom - 48).min(pixels(98));
+        if v.menu.is_none() && v.stream.is_none() && v.failure.is_none() && logo_size >= pixels(48)
+        {
+            f.logo = Some(Rect::new(
+                (w - logo_size) / 2,
+                logo_bottom - logo_size,
+                logo_size,
+                logo_size,
+            ));
+        }
         f.text(
             w / 2,
             center - pixels(21),
@@ -3070,8 +3091,17 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
         PANEL,
         0,
     );
+    let about_logo = menu == Menu::About && v.stream.is_none() && width >= pixels(198);
+    if about_logo {
+        f.logo = Some(Rect::new(
+            x + pixels(8),
+            y + pixels(4),
+            pixels(24),
+            pixels(24),
+        ));
+    }
     f.text(
-        x + pixels(12),
+        x + pixels(if about_logo { 38 } else { 12 }),
         y + pixels(11),
         pixels(10),
         7,
@@ -3635,6 +3665,33 @@ mod tests {
             quality: "max",
             toast: "",
         }
+    }
+
+    #[test]
+    fn logo_is_drawn_on_the_home_screen_and_in_about_but_not_over_media() {
+        let empty = Media::default();
+        let mut home = video(&empty);
+        let (x, y, w, h) = draw(home).logo_bounds().unwrap();
+        assert!((x * 2 + w - home.w).abs() <= 2);
+        assert!(y > 44 && w == h);
+        home.opening = Some(Duration::ZERO);
+        assert_eq!(draw(home).logo_bounds(), None);
+        home.opening = None;
+        home.menu = Some(Menu::Open);
+        assert_eq!(draw(home).logo_bounds(), None);
+        home.menu = None;
+        home.h = 180;
+        assert_eq!(draw(home).logo_bounds(), None);
+
+        let media = Media {
+            kind: Kind::Video,
+            ..Default::default()
+        };
+        let mut playing = video(&media);
+        assert_eq!(draw(playing).logo_bounds(), None);
+        playing.menu = Some(Menu::About);
+        let (_, _, w_about, _) = draw(playing).logo_bounds().unwrap();
+        assert!(w_about < w);
     }
 
     #[test]

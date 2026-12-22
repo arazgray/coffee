@@ -310,6 +310,34 @@ pub fn dark_windows_frame(id: i64) {
     }
 }
 
+#[cfg(windows)]
+pub fn set_windows_icon(id: i64) {
+    use std::{ffi::c_void, ptr};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn LoadIconW(module: *mut c_void, name: *const u16) -> *mut c_void;
+        fn SendMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+    }
+
+    // libmpv owns the window class, so set its two icons from Coffee.exe.
+    // LoadIconW returns a shared handle that remains valid for the process.
+    const WM_SETICON: u32 = 0x0080;
+    unsafe {
+        let module = GetModuleHandleW(ptr::null());
+        let icon = LoadIconW(module, ptr::without_provenance(1));
+        if !icon.is_null() {
+            let window = id as usize as *mut c_void;
+            SendMessageW(window, WM_SETICON, 0, icon as isize);
+            SendMessageW(window, WM_SETICON, 1, icon as isize);
+        }
+    }
+}
+
 pub fn open_target(target: &OsStr) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     let mut cmd = Command::new("xdg-open");

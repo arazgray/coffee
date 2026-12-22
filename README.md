@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/Kahve.png" alt="Coffee logo" width="96">
+  <img src="assets/coffee.png" alt="Coffee logo" width="96">
   <h1 align="center" style="display:inline">Coffee</h1>
 </p>
 
@@ -20,15 +20,15 @@
 
 ## Download
 
-**Coffee 1.18** · [Latest release](https://github.com/arazgray/coffee/releases/latest) · [SHA-256 checksums](https://github.com/arazgray/coffee/releases/download/v1.18/SHA256SUMS.txt)
+**Coffee 1.18.1** · [Latest release](https://github.com/arazgray/coffee/releases/latest) · [SHA-256 checksums](https://github.com/arazgray/coffee/releases/download/v1.18.1/SHA256SUMS.txt)
 
 | OS | Architecture |
 | --- | --- |
-| Linux — Ubuntu, Kubuntu, Debian (`.deb`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.18/coffee-1.18.0-amd64.deb) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.18/coffee-1.18.0-arm64.deb) |
-| Linux — Fedora (`.rpm`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.18/coffee-media-player-1.18.0-1.x86_64.rpm) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.18/coffee-media-player-1.18.0-1.aarch64.rpm) |
-| Linux — Arch and other distributions (`.tar.gz`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.18/coffee-1.18.0-linux-x86_64.tar.gz) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.18/coffee-1.18.0-linux-aarch64.tar.gz) |
-| macOS (`.zip`) | [Apple Silicon (ARM64)](https://github.com/arazgray/coffee/releases/download/v1.18/coffee-1.18.0-macos-arm64.zip) · [Intel (x86-64)](https://github.com/arazgray/coffee/releases/download/v1.18/coffee-1.18.0-macos-x86_64.zip) |
-| Windows x64 | [Setup (.exe)](https://github.com/arazgray/coffee/releases/download/v1.18/coffee-1.18.0-windows-x86_64-setup.exe) · [Portable (.zip)](https://github.com/arazgray/coffee/releases/download/v1.18/coffee-1.18.0-windows-x86_64.zip) · [Runtime sources](https://github.com/arazgray/coffee/releases/download/v1.18/coffee-1.18.0-windows-x86_64-runtime-sources.zip) |
+| Linux — Ubuntu, Kubuntu, Debian (`.deb`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.18.1/coffee-1.18.1-amd64.deb) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.18.1/coffee-1.18.1-arm64.deb) |
+| Linux — Fedora (`.rpm`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.18.1/coffee-media-player-1.18.1-1.x86_64.rpm) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.18.1/coffee-media-player-1.18.1-1.aarch64.rpm) |
+| Linux — Arch and other distributions (`.tar.gz`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.18.1/coffee-1.18.1-linux-x86_64.tar.gz) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.18.1/coffee-1.18.1-linux-aarch64.tar.gz) |
+| macOS (`.zip`) | [Apple Silicon (ARM64)](https://github.com/arazgray/coffee/releases/download/v1.18.1/coffee-1.18.1-macos-arm64.zip) · [Intel (x86-64)](https://github.com/arazgray/coffee/releases/download/v1.18.1/coffee-1.18.1-macos-x86_64.zip) |
+| Windows x64 | [Setup (.exe)](https://github.com/arazgray/coffee/releases/download/v1.18.1/coffee-1.18.1-windows-x86_64-setup.exe) · [Portable (.zip)](https://github.com/arazgray/coffee/releases/download/v1.18.1/coffee-1.18.1-windows-x86_64.zip) · [Runtime sources](https://github.com/arazgray/coffee/releases/download/v1.18.1/coffee-1.18.1-windows-x86_64-runtime-sources.zip) |
 
 ## Install
 
@@ -146,4 +146,4 @@ On Linux with libmpv 0.41, the [render test](tests/hdr-tone-mapping.py) checks t
 
 ## Artwork and license
 
-Coffee’s own source is licensed under [MIT](LICENSE). The bundled [Lucide](assets/LUCIDE-LICENSE) assets are converted to SDR vector paths at build time. `tools/sync-icons.mjs` refreshes them with `lucide` 1.80 installed; `tools/sync-logo.sh` refreshes the logo with ImageMagick and Potrace. Neither is needed to build or run from bundled assets. The Windows downloads include third-party libraries under their own licenses; see [Windows runtime notices](packaging/WINDOWS-RUNTIME.txt).
+Coffee’s own source is licensed under [MIT](LICENSE). The bundled [Lucide](assets/LUCIDE-LICENSE) assets are converted to SDR vector paths at build time. `tools/sync-icons.mjs` refreshes them with `lucide` 1.80 installed; `tools/sync-logo.sh` uses ImageMagick to generate the app icons from `assets/coffee.png`. Neither is needed to build or run from bundled assets. The Windows downloads include third-party libraries under their own licenses; see [Windows runtime notices](packaging/WINDOWS-RUNTIME.txt).

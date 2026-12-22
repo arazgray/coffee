@@ -2,6 +2,13 @@ use std::{collections::BTreeMap, env, fmt::Write, fs, path::PathBuf};
 use tiny_skia_path as sk;
 
 fn main() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=packaging/coffee.rc");
+        println!("cargo:rerun-if-changed=assets/icon.ico");
+        embed_resource::compile("packaging/coffee.rc", embed_resource::NONE)
+            .manifest_required()
+            .expect("Coffee executable icon");
+    }
     println!("cargo:rerun-if-changed=assets/lucide.json");
     let icons: BTreeMap<String, String> =
         serde_json::from_str(include_str!("assets/lucide.json")).expect("Lucide artwork");

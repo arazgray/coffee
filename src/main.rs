@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod branding;
 mod crop;
 mod engine;
 mod fonts;
@@ -3196,8 +3197,9 @@ impl App {
         let mut last_frame = Instant::now() - Duration::from_secs(1);
         let mut last_launch_poll = last_frame;
         let mut last_checkpoint = last_frame;
-        #[cfg(windows)]
-        let mut dark_hwnd = None;
+        let mut logo = branding::Overlay::default();
+        #[cfg(any(windows, target_os = "linux"))]
+        let mut window_id = None;
         loop {
             let interval = if self.photo_transition.is_some()
                 || self.controls.active(Instant::now())
@@ -3360,12 +3362,20 @@ impl App {
                     self.slide_visible(Instant::now());
                 }
             }
-            #[cfg(windows)]
-            if (resize || dark_hwnd.is_none())
-                && let Some(hwnd) = self.mpv.get("window-id").as_i64().filter(|id| *id != 0)
+            #[cfg(any(windows, target_os = "linux"))]
+            if (cfg!(windows) || !wayland)
+                && (resize || window_id.is_none())
+                && let Some(id) = self.mpv.get("window-id").as_i64().filter(|id| *id != 0)
             {
-                platform::dark_windows_frame(hwnd);
-                dark_hwnd = Some(hwnd);
+                #[cfg(windows)]
+                platform::dark_windows_frame(id);
+                if window_id != Some(id) {
+                    #[cfg(windows)]
+                    platform::set_windows_icon(id);
+                    #[cfg(target_os = "linux")]
+                    let _ = branding::set_x11_icon(id as u32);
+                    window_id = Some(id);
+                }
             }
             let now = Instant::now();
             self.sample_playback(now);
@@ -3546,6 +3556,7 @@ impl App {
             if let Some(editor) = &mut self.editor {
                 editor.render(&self.mpv, frame.edit_bounds);
             }
+            logo.show(&self.mpv, frame.logo_bounds());
             if let Some(end) = self.focus_after_scroll.take() {
                 let targets = frame.focus_targets(false);
                 self.focus = if end { targets.last() } else { targets.first() }.cloned();

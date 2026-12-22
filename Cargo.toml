@@ -1,6 +1,6 @@
 [package]
 name = "coffee"
-version = "1.18.0"
+version = "1.18.1"
 edition = "2024"
 description = "Coffee, a native libmpv media player"
 
@@ -25,6 +25,7 @@ ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
 flate2 = "1"
 pollster = "0.4"
 tar = "0.4"
+x11rb = "0.13"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -42,6 +43,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAppl
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSDate", "NSNotification", "NSObject", "NSRunLoop", "NSString", "NSTimer", "NSURL", "block2"] }
 
 [build-dependencies]
+embed-resource = "3.0"
 serde_json = "1"
 tiny-skia-path = "0.12"
 usvg = { version = "0.50", default-features = false }
