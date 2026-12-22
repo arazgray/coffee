@@ -347,6 +347,9 @@ impl Engine {
             ("ytdl", "no"),
             ("keep-open", "yes"),
             ("resume-playback", "no"),
+            // Keep crop offsets for the renderer. Applying them in the
+            // decoder can round a valid left offset to a memory boundary.
+            ("vd-apply-cropping", "no"),
             ("image-display-duration", "inf"),
             ("audio-display", "embedded-first"),
             ("cache", "yes"),

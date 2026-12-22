@@ -137,6 +137,7 @@ class Player:
         self.call("mouse", x2, y2)
         time.sleep(.10)
         self.call("keyup", "MBTN_LEFT")
+        time.sleep(.20)
 
     def open(self, path):
         self.call("loadfile", str(path), "replace")
@@ -275,14 +276,24 @@ def check_photo_editor(player, root, preview):
         wait(lambda: "Image copied to" in app.ass(), "Copying the photo failed")
         app.click("Edit")
         wait(preview.is_file, "Photo editor did not render")
-        x, y, w, h = map(int, preview.read_text().split())
+        x, y, w, h = map(int, preview.read_text().splitlines()[0].split())
         app.click_pos(24, 22)  # Crop
         wait(lambda: app.label("Drag to select the area to keep"), "Crop tool did not open")
         app.drag(x + w // 4, y + h // 4, x + w * 3 // 4, y + h * 3 // 4)
+        wait(lambda: "120 × 80" in app.ass(), "Crop selection did not appear")
+        shift = w // 10
+        app.drag(x + w // 2, y + h // 2, x + w // 2 + shift, y + h // 2)
+        moved = wait(lambda: re.search(r"120 × 80 · Offset (8[3-5]), 40", app.ass()),
+                     "Crop selection did not move without resizing")
+        right = x + round((int(moved[1]) + 120) * w / 240)
+        app.drag(right, y + h // 2, right + shift, y + h // 2)
+        resized = wait(lambda: re.search(r"(14[3-5]) × 80 · Offset", app.ass()),
+                       "Crop edge did not resize")
+        size = int(resized[1])
         app.click("Apply crop")
-        wait(lambda: "120 × 80" in app.ass(), "Crop did not update the photo")
+        wait(lambda: f"{size} × 80" in app.ass(), "Crop did not update the photo")
         app.click_pos(129, 22)  # Rotate right
-        wait(lambda: "80 × 120" in app.ass(), "Rotate did not swap the dimensions")
+        wait(lambda: f"80 × {size}" in app.ass(), "Rotate did not swap the dimensions")
         for x in (164, 199):   # Flip horizontally, then vertically
             stamp = preview.stat().st_mtime_ns
             app.click_pos(x, 22)
@@ -292,10 +303,17 @@ def check_photo_editor(player, root, preview):
         wait(lambda: "Pencil · Red · 32 px" in app.ass(), "Pencil width did not change")
         app.click_pos(150, 55)  # Blue swatch
         wait(lambda: "Pencil · Blue · 32 px" in app.ass(), "Pencil color did not change")
-        x, y, w, h = map(int, preview.read_text().split())
-        stamp = preview.stat().st_mtime_ns
+        x, y, w, h = map(int, preview.read_text().splitlines()[0].split())
+
+        def marked():
+            return preview.read_text().splitlines()[1] == "76 148 255"
+
         app.drag(x + w // 4, y + h // 2, x + w * 3 // 4, y + h // 2)
-        wait(lambda: preview.stat().st_mtime_ns != stamp, "Pencil did not change the preview")
+        wait(marked, "Pencil did not mark the center of the preview")
+        app.call("keypress", "Ctrl+z")
+        wait(lambda: not marked(), "Ctrl+Z did not undo the stroke")
+        app.drag(x + w // 4, y + h // 2, x + w * 3 // 4, y + h // 2)
+        wait(marked, "The second stroke did not reach the center")
         app.call("keypress", "Ctrl+c")
         wait(lambda: app.label("Image copied to clipboard."), "Ctrl+C did not copy the edited photo")
         app.click("Save copy")
@@ -303,8 +321,8 @@ def check_photo_editor(player, root, preview):
         assert source.read_bytes() == original, "The original image was changed"
         rgba = subprocess.check_output(["ffmpeg", "-v", "error", "-i", output, "-frames:v", "1",
                                         "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
-        assert len(rgba) == 80 * 120 * 4
-        center = (60 * 80 + 40) * 4
+        assert len(rgba) == 80 * size * 4
+        center = (size // 2 * 80 + 40) * 4
         assert rgba[center:center + 4] == bytes((76, 148, 255, 255)), (
             "The blue marker was not saved at the center", list(rgba[center:center + 4]),
             "number of blue pixels", rgba.count(bytes((76, 148, 255, 255))),
@@ -314,7 +332,50 @@ def check_photo_editor(player, root, preview):
         wait(lambda: app.get("video-params") and app.label("Edit"), "Photo did not reopen")
         app.call("keypress", "Ctrl+c")
         wait(lambda: "Image copied to" in app.ass(), "Ctrl+C did not copy the unedited photo")
-    print("Verified photo copy by context menu and keyboard, crop, rotate, flip, pencil, and PNG export.")
+    print("Verified photo copy, movable and resizable crop, rotate, flip, pencil, undo, and PNG export.")
+
+
+def check_video_crop(player, root, preview):
+    source, output = root / "Crop source.mp4", root / "Video crop.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=318x178:r=12:d=2",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:v", "libx264",
+                    "-threads", "1", "-c:a", "aac", "-metadata", "title=Crop fixture", source], check=True)
+    original = source.read_bytes()
+    preview.unlink(missing_ok=True)
+    with player(source, locate=output) as app:
+        app.set("pause", True)
+        app.click_pos(145, 145, 2)
+        app.click("Crop video…")
+        wait(preview.is_file, "Video crop preview did not open")
+        x, y, w, h = map(int, preview.read_text().splitlines()[0].split())
+        l, t, r, b = w // 4, h // 4, w * 3 // 4, h * 3 // 4
+        app.drag(x + l, y + t, x + r, y + b)
+        left, top = (int(l * 318 / w + .5) + 1) & ~1, (int(t * 178 / h + .5) + 1) & ~1
+        width, height = (int(r * 318 / w + .5) & ~1) - left, (int(b * 178 / h + .5) & ~1) - top
+        wait(lambda: f"{width} × {height}" in app.ass(), "Video crop did not align to the codec grid")
+        app.click("Save crop")
+        wait(output.is_file, "Cropped video was not saved", timeout=30)
+        wait(lambda: app.label("Saved Video crop.mp4"), "Video export did not finish")
+
+    assert source.read_bytes() == original
+    meta = json.loads(subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", output]))
+    assert meta["format"]["tags"]["title"] == "Crop fixture"
+    assert "mp4" in meta["format"]["format_name"]
+    assert [s["codec_name"] for s in meta["streams"]] == ["h264", "aac"]
+
+    def ffmpeg(path, *args):
+        return subprocess.check_output(
+            ["ffmpeg", "-v", "error", "-flags", "+unaligned", "-i", path, *args, "-"])
+
+    video = ("-map", "0:v", "-threads", "1", "-pix_fmt", "yuv420p", "-f", "rawvideo")
+    assert ffmpeg(source, "-vf", f"crop={width}:{height}:{left}:{top}", *video) == ffmpeg(output, *video)
+    audio = ("-map", "0:a", "-c", "copy", "-f", "data")
+    assert ffmpeg(source, *audio) == ffmpeg(output, *audio)
+    slices = ("-map", "0:v", "-c", "copy", "-bsf:v",
+              "h264_mp4toannexb,filter_units=pass_types=1-5", "-f", "h264")
+    assert ffmpeg(source, *slices) == ffmpeg(output, *slices)
+    print("Verified the video crop kept the decoded pixels and encoded video slices and audio unchanged.")
 
 
 def main(executable, probe):
@@ -415,6 +476,7 @@ def main(executable, probe):
         try:
             check_repeat(player, a, root)
             check_photo_editor(player, root, preview)
+            check_video_crop(player, root, preview)
             if os.environ.get("COFFEE_TEST_FEATURES_ONLY") == "1":
                 return
 

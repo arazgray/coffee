@@ -30,7 +30,7 @@ def imports(path):
 
 
 pending = [stage / "Coffee.exe", *(binary / name for name in
-           ("libmpv-2.dll", "libheif.dll", "ffmpeg.exe"))]
+           ("libmpv-2.dll", "libheif.dll", "ffmpeg.exe", "ffprobe.exe"))]
 seen, packages = set(), set()
 while pending:
     path = pending.pop()

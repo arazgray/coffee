@@ -1,18 +1,23 @@
-use crate::engine::{Engine, Snapshot};
+use crate::{
+    crop::{self, Bounds, Point, Selection},
+    engine::{Engine, Snapshot},
+};
 use resvg::tiny_skia::{
-    Color, FilterQuality, IntRect, IntSize, LineCap, Paint, PathBuilder, Pixmap, PixmapPaint, Rect,
+    Color, FilterQuality, IntRect, IntSize, LineCap, Paint, PathBuilder, Pixmap, PixmapPaint,
     Stroke, Transform,
 };
 use std::{
     borrow::Cow,
+    collections::{HashMap, VecDeque},
     io::BufWriter,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 const OVERLAY: &str = "4";
-pub type Point = (i32, i32);
-pub type Bounds = (i32, i32, i32, i32);
+const UNDO_STEPS: usize = 50;
+const UNDO_BYTES: usize = 256 * 1024 * 1024;
+const TILE_SIZE: u32 = 64;
 
 pub const WIDTHS: [u8; 4] = [4, 12, 32, 64];
 pub const COLORS: [(&str, &str, [u8; 3]); 6] = [
@@ -32,6 +37,7 @@ pub enum Tool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edit {
+    Undo,
     Tool(Tool),
     ApplyCrop,
     Width(u8),
@@ -51,12 +57,46 @@ pub struct Editor {
     pub tool: Option<Tool>,
     pub width: u8,
     pub color: usize,
-    pub changed: bool,
     pub confirm_close: bool,
     pub saving: bool,
-    crop: Option<(Point, Point)>,
-    cursor: Option<Point>,
+    crop: Selection,
+    video_grid: Option<(u32, u32)>,
+    stroke: Option<BrushStroke>,
+    undo: VecDeque<UndoStep>,
+    undo_bytes: usize,
+    revision: u64,
+    saved_revision: u64,
+    latest_revision: u64,
     preview: Option<Bounds>,
+}
+
+struct BrushStroke {
+    last: Point,
+    revision: u64,
+    tiles: Tiles,
+}
+
+type Tiles = HashMap<(u32, u32), Pixmap>;
+
+enum Before {
+    Crop(Arc<Pixmap>),
+    Stroke(Tiles),
+    Transform(Edit),
+}
+
+impl Before {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Crop(pixels) => pixels.data().len(),
+            Self::Stroke(tiles) => tiles.values().map(|p| p.data().len()).sum(),
+            Self::Transform(_) => 0,
+        }
+    }
+}
+
+struct UndoStep {
+    revision: u64,
+    before: Before,
 }
 
 impl Editor {
@@ -66,11 +106,16 @@ impl Editor {
             tool: None,
             width: WIDTHS[1],
             color: 2,
-            changed: false,
             confirm_close: false,
             saving: false,
-            crop: None,
-            cursor: None,
+            crop: Selection::default(),
+            video_grid: None,
+            stroke: None,
+            undo: VecDeque::new(),
+            undo_bytes: 0,
+            revision: 0,
+            saved_revision: 0,
+            latest_revision: 0,
             preview: None,
         })
     }
@@ -79,95 +124,138 @@ impl Editor {
         Arc::clone(&self.pixels)
     }
 
+    pub fn video(snapshot: Snapshot, grid: (u32, u32)) -> Result<Self, String> {
+        let mut editor = Self::new(snapshot)?;
+        editor.video_grid = Some(grid);
+        editor.tool = Some(Tool::Crop);
+        Ok(editor)
+    }
+
+    pub fn video_crop(&self) -> bool {
+        self.video_grid.is_some()
+    }
+
     pub fn size(&self) -> (u32, u32) {
         (self.pixels.width(), self.pixels.height())
     }
 
-    pub fn dragging(&self) -> bool {
-        self.cursor.is_some()
+    pub fn changed(&self) -> bool {
+        self.revision != self.saved_revision
     }
 
-    pub fn cancel_drag(&mut self) {
-        self.cursor = None;
+    pub fn mark_saved(&mut self) {
+        self.saved_revision = self.revision;
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.stroke.is_some() || !self.undo.is_empty()
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.stroke.is_some() || self.crop.dragging()
+    }
+
+    pub fn finish_drag(&mut self) {
+        if self.crop.dragging()
+            && let Some(grid) = self.video_grid
+        {
+            let size = self.size();
+            self.crop.snap(size, grid);
+            self.preview = None;
+        }
+        self.crop.finish();
+        if let Some(stroke) = self.stroke.take() {
+            self.remember(stroke.revision, Before::Stroke(stroke.tiles));
+        }
     }
 
     pub fn cancel_crop(&mut self) -> bool {
-        if self.crop.take().is_some() {
+        let cleared = self.crop.clear();
+        if cleared {
             self.preview = None;
-            self.cancel_drag();
-            true
-        } else {
-            false
         }
+        cleared
     }
 
     pub fn crop_size(&self) -> Option<(i32, i32)> {
-        self.crop_rect().map(|(_, _, w, h)| (w, h))
+        self.crop_bounds().map(|(_, _, w, h)| (w, h))
     }
 
-    fn crop_rect(&self) -> Option<Bounds> {
-        let ((ax, ay), (bx, by)) = self.crop?;
-        (ax != bx && ay != by).then(|| {
-            (
-                ax.min(bx),
-                ay.min(by),
-                ax.abs_diff(bx) as i32,
-                ay.abs_diff(by) as i32,
-            )
-        })
-    }
-
-    fn source_point(&self, (x, y): Point, (left, top, w, h): Bounds) -> Point {
-        let (iw, ih) = self.size();
-        let map = |pos: i32, start: i32, view: i32, source: u32| {
-            let value = f64::from(pos - start) * f64::from(source) / f64::from(view);
-            value.round().clamp(0.0, f64::from(source)) as i32
-        };
-        (map(x, left, w, iw), map(y, top, h, ih))
+    pub fn crop_bounds(&self) -> Option<Bounds> {
+        self.crop.rect()
     }
 
     pub fn begin(&mut self, point: Point, bounds: Bounds) -> bool {
-        let (x, y, w, h) = bounds;
         if self.tool.is_none()
             || self.confirm_close
             || self.saving
-            || point.0 < x
-            || point.1 < y
-            || point.0 >= x + w
-            || point.1 >= y + h
+            || !crop::contains(point, bounds)
         {
             return false;
         }
-        let point = self.source_point(point, bounds);
-        self.cursor = Some(point);
+        self.finish_drag();
+        let size = self.size();
         match self.tool {
             Some(Tool::Crop) => {
-                self.crop = Some((point, point));
+                self.crop.begin(point, bounds, size);
                 self.preview = None;
             }
-            Some(Tool::Pencil) => self.mark(point, point),
+            Some(Tool::Pencil) => {
+                let point = crop::source_point(point, bounds, size);
+                self.stroke = Some(BrushStroke {
+                    last: point,
+                    revision: self.advance_revision(),
+                    tiles: Tiles::new(),
+                });
+                self.mark(point, point);
+            }
             None => unreachable!(),
         }
         true
     }
 
     pub fn drag(&mut self, point: Point, bounds: Bounds) {
-        if let Some(previous) = self.cursor {
-            let point = self.source_point(point, bounds);
-            if point == previous {
-                return;
-            }
-            self.cursor = Some(point);
-            if let Some((_, end)) = &mut self.crop {
-                *end = point;
-                self.preview = None;
-            } else if self.tool == Some(Tool::Pencil) {
+        let size = self.size();
+        if self.crop.update(point, bounds, size) {
+            self.preview = None;
+        }
+        if let Some(stroke) = &mut self.stroke {
+            let point = crop::source_point(point, bounds, size);
+            if point != stroke.last {
+                let previous = std::mem::replace(&mut stroke.last, point);
                 self.mark(previous, point);
             }
         }
     }
 
     fn mark(&mut self, from: Point, to: Point) {
+        // Keep each original tile once per stroke, including the fringes of
+        // the antialiasing, instead of retaining a full bitmap per pencil drag.
+        let (iw, ih) = self.size();
+        let pad = i32::from(self.width.div_ceil(2)) + 2;
+        let first_x = (from.0.min(to.0) - pad).max(0) as u32 / TILE_SIZE;
+        let first_y = (from.1.min(to.1) - pad).max(0) as u32 / TILE_SIZE;
+        let last_x = ((from.0.max(to.0) + pad) as u32).min(iw - 1) / TILE_SIZE;
+        let last_y = ((from.1.max(to.1) + pad) as u32).min(ih - 1) / TILE_SIZE;
+        if let Some(stroke) = &mut self.stroke {
+            for ty in first_y..=last_y {
+                for tx in first_x..=last_x {
+                    let (x, y) = (tx * TILE_SIZE, ty * TILE_SIZE);
+                    stroke.tiles.entry((x, y)).or_insert_with(|| {
+                        let tile = IntRect::from_xywh(
+                            x as i32,
+                            y as i32,
+                            TILE_SIZE.min(iw - x),
+                            TILE_SIZE.min(ih - y),
+                        )
+                        .unwrap();
+                        self.pixels
+                            .clone_rect(tile)
+                            .expect("tile is within the photo")
+                    });
+                }
+            }
+        }
         let width = f32::from(self.width);
         let [r, g, b] = COLORS[self.color].2;
         let paint = Paint {
@@ -203,13 +291,13 @@ impl Editor {
                 );
             }
         }
-        self.changed = true;
         self.preview = None;
     }
 
     pub fn apply(&mut self, action: Edit) -> Result<(), String> {
-        self.cancel_drag();
+        self.finish_drag();
         match action {
+            Edit::Undo => self.undo()?,
             Edit::Tool(tool) => {
                 self.cancel_crop();
                 self.tool = (self.tool != Some(tool)).then_some(tool);
@@ -217,50 +305,78 @@ impl Editor {
             Edit::Width(width) => self.width = width,
             Edit::Color(index) => self.color = index,
             Edit::ApplyCrop => {
-                if let Some((x, y, w, h)) = self.crop_rect() {
+                if let Some((x, y, w, h)) = self.crop.rect() {
                     let image = IntRect::from_xywh(x, y, w as u32, h as u32)
                         .and_then(|rect| self.pixels.clone_rect(rect))
                         .ok_or("Couldn’t crop this photo.")?;
-                    self.replace(image);
+                    let old = std::mem::replace(&mut self.pixels, Arc::new(image));
+                    self.commit(Before::Crop(old));
                     self.tool = None;
                 }
             }
             Edit::RotateLeft | Edit::RotateRight | Edit::FlipHorizontal | Edit::FlipVertical => {
-                self.transform(action)?;
+                self.pixels = Arc::new(transformed(&self.pixels, action)?);
+                self.commit(Before::Transform(match action {
+                    Edit::RotateLeft => Edit::RotateRight,
+                    Edit::RotateRight => Edit::RotateLeft,
+                    _ => action,
+                }));
             }
             _ => {}
         }
         Ok(())
     }
 
-    fn replace(&mut self, image: Pixmap) {
-        self.pixels = Arc::new(image);
-        self.changed = true;
-        self.crop = None;
+    fn advance_revision(&mut self) -> u64 {
+        self.latest_revision += 1;
+        std::mem::replace(&mut self.revision, self.latest_revision)
+    }
+
+    fn commit(&mut self, before: Before) {
+        let revision = self.advance_revision();
+        self.remember(revision, before);
+        self.crop.clear();
         self.preview = None;
     }
 
-    fn transform(&mut self, action: Edit) -> Result<(), String> {
-        let (w, h) = self.size();
-        let (out_w, out_h) = if matches!(action, Edit::RotateLeft | Edit::RotateRight) {
-            (h, w)
-        } else {
-            (w, h)
-        };
-        let mut output = Pixmap::new(out_w, out_h).ok_or("Couldn’t transform this photo.")?;
-        let source = self.pixels.pixels();
-        for (i, pixel) in output.pixels_mut().iter_mut().enumerate() {
-            let (x, y) = (i as u32 % out_w, i as u32 / out_w);
-            let (sx, sy) = match action {
-                Edit::RotateLeft => (w - 1 - y, x),
-                Edit::RotateRight => (y, h - 1 - x),
-                Edit::FlipHorizontal => (w - 1 - x, y),
-                Edit::FlipVertical => (x, h - 1 - y),
-                _ => unreachable!(),
-            };
-            *pixel = source[(sy * w + sx) as usize];
+    fn remember(&mut self, revision: u64, before: Before) {
+        self.undo_bytes += before.bytes();
+        self.undo.push_back(UndoStep { revision, before });
+        while self.undo.len() > 1 && (self.undo.len() > UNDO_STEPS || self.undo_bytes > UNDO_BYTES)
+        {
+            self.undo_bytes -= self.undo.pop_front().unwrap().before.bytes();
         }
-        self.replace(output);
+    }
+
+    fn undo(&mut self) -> Result<(), String> {
+        let Some(step) = self.undo.back() else {
+            return Ok(());
+        };
+        let transform = match step.before {
+            Before::Transform(action) => Some(transformed(&self.pixels, action)?),
+            _ => None,
+        };
+        let step = self.undo.pop_back().unwrap();
+        self.undo_bytes -= step.before.bytes();
+        match step.before {
+            Before::Crop(previous) => self.pixels = previous,
+            Before::Transform(_) => self.pixels = Arc::new(transform.unwrap()),
+            Before::Stroke(tiles) => {
+                let image = Arc::make_mut(&mut self.pixels);
+                let width = image.width() as usize;
+                let pixels = image.pixels_mut();
+                for ((x, y), tile) in tiles {
+                    let tile_w = tile.width() as usize;
+                    for (row, source) in tile.pixels().chunks_exact(tile_w).enumerate() {
+                        let dest = (y as usize + row) * width + x as usize;
+                        pixels[dest..dest + tile_w].copy_from_slice(source);
+                    }
+                }
+            }
+        }
+        self.revision = step.revision;
+        self.crop.clear();
+        self.preview = None;
         Ok(())
     }
 
@@ -294,39 +410,7 @@ impl Editor {
             Transform::from_scale(sx, sy),
             None,
         );
-        if let Some((x, y, w, h)) = self.crop_rect() {
-            let (x1, y1, x2, y2) = (
-                x as f32 * sx,
-                y as f32 * sy,
-                (x + w) as f32 * sx,
-                (y + h) as f32 * sy,
-            );
-            let mut paint = Paint::default();
-            paint.set_color_rgba8(0, 0, 0, 160);
-            for (left, top, right, bottom) in [
-                (0.0, 0.0, pw as f32, y1),
-                (0.0, y2, pw as f32, ph as f32),
-                (0.0, y1, x1, y2),
-                (x2, y1, pw as f32, y2),
-            ] {
-                if let Some(rect) = Rect::from_ltrb(left, top, right, bottom) {
-                    preview.fill_rect(rect, &paint, Transform::identity(), None);
-                }
-            }
-            if let Some(rect) = Rect::from_ltrb(x1, y1, x2, y2) {
-                paint.set_color_rgba8(255, 255, 255, 255);
-                preview.stroke_path(
-                    &PathBuilder::from_rect(rect),
-                    &paint,
-                    &Stroke {
-                        width: 2.0,
-                        ..Stroke::default()
-                    },
-                    Transform::identity(),
-                    None,
-                );
-            }
-        }
+        self.crop.draw(&mut preview, (iw, ih));
         for pixel in preview.data_mut().as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
@@ -338,6 +422,29 @@ impl Editor {
     pub fn clear_overlay(mpv: &Engine) {
         let _ = mpv.command(&["overlay-remove", OVERLAY]);
     }
+}
+
+fn transformed(image: &Pixmap, action: Edit) -> Result<Pixmap, String> {
+    let (w, h) = (image.width(), image.height());
+    let (out_w, out_h) = if matches!(action, Edit::RotateLeft | Edit::RotateRight) {
+        (h, w)
+    } else {
+        (w, h)
+    };
+    let mut output = Pixmap::new(out_w, out_h).ok_or("Couldn’t transform this photo.")?;
+    let source = image.pixels();
+    for (i, pixel) in output.pixels_mut().iter_mut().enumerate() {
+        let (x, y) = (i as u32 % out_w, i as u32 / out_w);
+        let (sx, sy) = match action {
+            Edit::RotateLeft => (w - 1 - y, x),
+            Edit::RotateRight => (y, h - 1 - x),
+            Edit::FlipHorizontal => (w - 1 - x, y),
+            Edit::FlipVertical => (x, h - 1 - y),
+            _ => unreachable!(),
+        };
+        *pixel = source[(sy * w + sx) as usize];
+    }
+    Ok(output)
 }
 
 pub fn raster(mut snapshot: Snapshot) -> Result<Pixmap, String> {
@@ -469,7 +576,7 @@ mod tests {
         photo.apply(Edit::Color(5)).unwrap();
         assert!(photo.begin((32, 32), bounds));
         photo.drag((96, 32), bounds);
-        photo.cancel_drag();
+        photo.finish_drag();
         photo.apply(Edit::FlipVertical).unwrap();
         let temp = tempfile::tempdir().unwrap();
         let output = save_copy(&temp.path().join("copy"), &photo.pixels).unwrap();
@@ -481,5 +588,39 @@ mod tests {
         assert_eq!(pixels.pixel(32, 19).unwrap().blue(), 255);
         assert_eq!(pixels.pixel(32, 25).unwrap().blue(), 0);
         assert_eq!(pixels.pixel(32, 19).unwrap().red(), 76);
+    }
+
+    #[test]
+    fn undo_restores_a_complete_stroke_crop_and_transform() {
+        let mut photo = editor(150, 115);
+        let original = photo.pixels();
+        photo.apply(Edit::Tool(Tool::Pencil)).unwrap();
+        let view = (0, 0, 150, 115);
+        photo.apply(Edit::Width(32)).unwrap();
+        assert!(photo.begin((14, 13), view));
+        photo.drag((91, 72), view);
+        photo.drag((139, 96), view);
+        photo.finish_drag();
+        let painted = photo.pixels();
+        assert_ne!(painted.data(), original.data());
+        assert!(photo.changed());
+        photo.mark_saved();
+        assert!(!photo.changed());
+
+        photo.apply(Edit::Tool(Tool::Crop)).unwrap();
+        photo.begin((20, 25), view);
+        photo.drag((135, 97), view);
+        photo.apply(Edit::ApplyCrop).unwrap();
+        photo.apply(Edit::RotateRight).unwrap();
+        assert_eq!(photo.size(), (72, 115));
+        photo.apply(Edit::Undo).unwrap();
+        assert_eq!(photo.size(), (115, 72));
+        photo.apply(Edit::Undo).unwrap();
+        assert_eq!(photo.pixels().data(), painted.data());
+        assert!(!photo.changed());
+        photo.apply(Edit::Undo).unwrap();
+        assert_eq!(photo.pixels().data(), original.data());
+        assert!(photo.changed()); // undo moved past the last saved revision
+        assert!(!photo.can_undo());
     }
 }

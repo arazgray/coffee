@@ -274,6 +274,7 @@ pub struct Media {
     pub software_av1: bool,
     pub high_rate_4k: bool,
     pub hls: bool,
+    pub video_crop: bool,
 }
 
 fn string(v: &Value) -> String {
@@ -390,12 +391,22 @@ impl Media {
                 })
             })
             .unwrap_or(&Value::Null);
-        let width = source["w"].as_i64().or_else(|| video["demux-w"].as_i64());
-        let height = source["h"].as_i64().or_else(|| video["demux-h"].as_i64());
+        let width = source["crop-w"]
+            .as_i64()
+            .or_else(|| source["w"].as_i64())
+            .or_else(|| video["demux-w"].as_i64());
+        let height = source["crop-h"]
+            .as_i64()
+            .or_else(|| source["h"].as_i64())
+            .or_else(|| video["demux-h"].as_i64());
         let resolution = match (width, height) {
             (Some(w), Some(h)) => format!("{w} × {h}"),
             _ => "Not reported".into(),
         };
+        let video_crop = kind == Kind::Video
+            && video["codec"]
+                .as_str()
+                .is_some_and(|codec| crate::video_crop::available(&path, codec));
         let fps = mpv
             .get("container-fps")
             .as_f64()
@@ -498,6 +509,7 @@ impl Media {
             software_av1,
             high_rate_4k,
             hls,
+            video_crop,
         }
     }
 }

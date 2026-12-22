@@ -111,6 +111,7 @@ pub enum Action {
     PlayOriginal,
     PhotoZoom(PhotoZoom),
     EditPhoto,
+    EditVideo,
     CopyPhoto,
     PhotoEdit(Edit),
     SlideshowMusic,
@@ -253,7 +254,7 @@ pub struct Frame {
     panel_start: Option<usize>,
     row_hits: Option<(usize, usize)>,
     pub menu_scroll: Option<(usize, usize)>,
-    pub edit_bounds: Option<photo_edit::Bounds>,
+    pub edit_bounds: Option<crate::crop::Bounds>,
 }
 
 impl Frame {
@@ -357,6 +358,8 @@ impl Frame {
             }
             Action::EditPhoto => "Edit photo",
             Action::PhotoEdit(Edit::Tool(Tool::Crop)) => "Crop",
+            Action::PhotoEdit(Edit::Undo) if cfg!(target_os = "macos") => "Undo · Cmd+Z",
+            Action::PhotoEdit(Edit::Undo) => "Undo · Ctrl+Z",
             Action::PhotoEdit(Edit::Tool(Tool::Pencil)) => "Pencil",
             Action::PhotoEdit(Edit::RotateLeft) => "Rotate left",
             Action::PhotoEdit(Edit::RotateRight) => "Rotate right",
@@ -365,6 +368,9 @@ impl Frame {
             Action::PhotoEdit(Edit::Close) => "Close photo editor",
             Action::PhotoEdit(Edit::Copy) if cfg!(target_os = "macos") => "Copy image · Cmd+C",
             Action::PhotoEdit(Edit::Copy) => "Copy image · Ctrl+C",
+            Action::PhotoEdit(Edit::Save) if v.editor.is_some_and(Editor::video_crop) => {
+                "Save crop without re-encoding"
+            }
             Action::PhotoEdit(Edit::Save) => "Save a PNG copy",
             Action::PhotoEdit(Edit::Color(index)) => photo_edit::COLORS[*index].0,
             Action::Mute if v.muted => "Unmute · M",
@@ -1308,8 +1314,9 @@ fn photo_actions(f: &mut Frame, v: View<'_>) {
 
 fn photo_editor(f: &mut Frame, v: View<'_>, editor: &Editor) {
     let enabled = !editor.saving && !v.picking_file && !editor.confirm_close;
-    let can_export = enabled && editor.crop_size().is_none();
-    let controls = [
+    let video = editor.video_crop();
+    let can_export = enabled && (editor.crop_size().is_some() == video);
+    let photo_controls = [
         ("Crop", Edit::Tool(Tool::Crop)),
         ("Pencil", Edit::Tool(Tool::Pencil)),
         ("RotateCcw", Edit::RotateLeft),
@@ -1318,7 +1325,13 @@ fn photo_editor(f: &mut Frame, v: View<'_>, editor: &Editor) {
         ("FlipVertical2", Edit::FlipVertical),
         ("Copy", Edit::Copy),
         ("X", Edit::Close),
+        ("Undo2", Edit::Undo),
     ];
+    let controls: &[_] = if video {
+        &[("X", Edit::Close)]
+    } else {
+        &photo_controls
+    };
     let save_width = if v.w >= 360 { 86 } else { 34 };
     let columns = ((v.w - 16 - save_width - 4) / 35).clamp(1, controls.len() as i32);
     let tools_end = 8 + (controls.len() as i32 + columns - 1) / columns * 35;
@@ -1359,7 +1372,7 @@ fn photo_editor(f: &mut Frame, v: View<'_>, editor: &Editor) {
     }
     f.rect(Rect::new(0, 0, v.w, header), 0, BAR, 0);
     f.rect(Rect::new(0, footer, v.w, 43), 0, BAR, 0);
-    for (i, (icon, edit)) in controls.into_iter().enumerate() {
+    for (i, (icon, edit)) in controls.iter().copied().enumerate() {
         let i = i as i32;
         let active = matches!(edit, Edit::Tool(tool) if Some(tool) == editor.tool);
         f.icon_button(
@@ -1367,15 +1380,20 @@ fn photo_editor(f: &mut Frame, v: View<'_>, editor: &Editor) {
             icon,
             v,
             active,
-            enabled && (edit != Edit::Copy || can_export),
+            enabled
+                && (edit != Edit::Copy || can_export)
+                && (edit != Edit::Undo || editor.can_undo()),
             Action::PhotoEdit(edit),
         );
+    }
+    if video && v.w >= 340 {
+        f.text(48, 16, 12, 7, TEXT, true, "Crop video without re-encoding");
     }
     let save = Rect::new(v.w - 8 - save_width, 8, save_width, 30);
     if save_width > 34 {
         f.labeled_button(
             save,
-            "Save copy",
+            if video { "Save crop" } else { "Save copy" },
             (Some("Save"), None),
             v,
             (can_export, can_export),
@@ -1440,9 +1458,9 @@ fn photo_editor(f: &mut Frame, v: View<'_>, editor: &Editor) {
             Action::PhotoEdit(Edit::Close),
         );
     } else {
-        let crop = editor.crop_size();
+        let crop = editor.crop_bounds();
         let mut space = v.w - 20;
-        if crop.is_some() {
+        if crop.is_some() && !video {
             let width = 102.min(space);
             f.button(
                 Rect::new(v.w - width - 8, footer + 6, width, 30),
@@ -1455,13 +1473,25 @@ fn photo_editor(f: &mut Frame, v: View<'_>, editor: &Editor) {
         }
         if space >= 35 {
             let status = if editor.saving {
-                "Saving PNG…".into()
+                if video {
+                    "Checking headers and copying video streams…"
+                } else {
+                    "Saving PNG…"
+                }
+                .into()
             } else if v.picking_file {
-                "Choose where to save the PNG…".into()
+                if video {
+                    "Choose where to save the video copy…"
+                } else {
+                    "Choose where to save the PNG…"
+                }
+                .into()
             } else if !v.toast.is_empty() {
                 v.toast.to_owned()
-            } else if let Some((w, h)) = crop {
-                format!("{w} × {h} · Crop selection")
+            } else if let Some((x, y, w, h)) = crop {
+                format!("{w} × {h} · Offset {x}, {y} · Drag the box or its handles")
+            } else if video {
+                "Drag to select the area to keep · Hidden edges remain in the file".into()
             } else if editor.tool == Some(Tool::Crop) {
                 "Drag to select the area to keep".into()
             } else if pencil {
@@ -1473,7 +1503,7 @@ fn photo_editor(f: &mut Frame, v: View<'_>, editor: &Editor) {
             } else {
                 format!(
                     "{iw} × {ih}{}",
-                    if editor.changed {
+                    if editor.changed() {
                         " · Unsaved edits"
                     } else {
                         ""
@@ -2677,6 +2707,9 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
                 } else {
                     note("Play / Pause")
                 });
+                if v.media.video_crop && !v.live_playing && v.opening.is_none() {
+                    rows.push(row("Crop video…", Action::EditVideo));
+                }
             }
             rows.push(if v.media.containing_folder().is_some() {
                 row("Open containing folder", Action::OpenContainingFolder)
@@ -2802,6 +2835,9 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
         Menu::Playback => {
             if v.prepare.is_some() {
                 rows.push(row("Smooth Playback…", Action::Menu(Menu::Prepare)));
+            }
+            if v.media.video_crop && !v.live_playing && v.opening.is_none() {
+                rows.push(row("Crop video…", Action::EditVideo));
             }
             if !v.chapters.is_empty() {
                 rows.push(row("Chapters · J", Action::Menu(Menu::Chapters)));
@@ -2961,6 +2997,11 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
                     "Cmd+C  —  Copy photo"
                 } else {
                     "Ctrl+C  —  Copy photo"
+                },
+                if cfg!(target_os = "macos") {
+                    "Cmd+Z  —  Undo photo edit"
+                } else {
+                    "Ctrl+Z  —  Undo photo edit"
                 },
                 if cfg!(target_os = "macos") {
                     "O / Cmd+O  —  Open files"

@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod crop;
 mod engine;
 mod fonts;
 mod gpu;
@@ -23,6 +24,7 @@ mod subtitles;
 mod tone_mapping;
 mod ui;
 mod updates;
+mod video_crop;
 
 use engine::{Engine, Event, PlaybackPosition, PointerEvent};
 use gpu::{DecodeChoice, Devices};
@@ -55,6 +57,7 @@ enum Picker {
     Subtitles,
     Save,
     SavePhoto,
+    SaveVideo,
     Load,
     Locate,
 }
@@ -69,6 +72,8 @@ enum Input {
     Picked(Picker, Result<Vec<String>, String>),
     PhotoSaved(Result<PathBuf, String>),
     PhotoCopied(Option<arboard::Clipboard>, Result<(), String>),
+    VideoCropReady(i64, Result<video_crop::Plan, String>),
+    VideoCropSaved(i64, Result<PathBuf, String>),
     FontsLoaded(fonts::Catalog),
     UpdateChecked(Result<Option<updates::Update>, String>),
     UpdateProgress(u8),
@@ -409,6 +414,8 @@ struct App {
     photo_drag: Option<PhotoDrag>,
     photo_pan: [f64; 2],
     editor: Option<Editor>,
+    video_inspection: Option<i64>,
+    video_edit: Option<VideoEdit>,
     copying_photo: bool,
     photo_clipboard: Option<arboard::Clipboard>,
     pending_click: Option<PendingClick>,
@@ -455,6 +462,11 @@ struct App {
     next_update_check: Option<Instant>,
     update: Option<updates::Update>,
     update_progress: Option<u8>,
+}
+
+struct VideoEdit {
+    plan: std::sync::Arc<video_crop::Plan>,
+    was_paused: bool,
 }
 
 impl App {
@@ -1753,7 +1765,86 @@ impl App {
         Ok(())
     }
 
-    fn close_photo_editor(&mut self) {
+    fn open_video_editor(&mut self) -> Result<(), String> {
+        self.menu = None;
+        if self.video_inspection.is_some() || self.picker {
+            return Ok(());
+        }
+        if !self.media.video_crop || self.live.is_some() || self.opening.is_some() {
+            return Err(
+                "Video cropping needs a local H.264 or H.265 video in MP4, MOV, or MKV.".into(),
+            );
+        }
+        if self.prepared_track.is_some() {
+            return Err("Switch to the original video before cropping.".into());
+        }
+        let id = self.active_file.ok_or("No video is loaded.")?;
+        let path = PathBuf::from(&self.media.path);
+        let tx = self.tx.clone();
+        self.video_inspection = Some(id);
+        self.note("Checking video crop headers…");
+        thread::spawn(move || {
+            let _ = tx.send(Input::VideoCropReady(id, video_crop::Plan::inspect(path)));
+        });
+        Ok(())
+    }
+
+    fn begin_video_editor(&mut self, plan: video_crop::Plan) -> Result<(), String> {
+        let was_paused = self.mpv.get("pause").as_bool().unwrap_or(true);
+        let rotation = self
+            .mpv
+            .get("video-params/rotate")
+            .as_i64()
+            .unwrap_or(0)
+            .rem_euclid(360);
+        if rotation != i64::from(plan.rotation()) {
+            return Err(
+                "The displayed video orientation doesn’t match the file’s crop coordinates.".into(),
+            );
+        }
+        self.mpv.set("pause", "yes")?;
+        let result = (|| {
+            let snapshot = self
+                .mpv
+                .photo_snapshot()
+                .ok_or("Couldn’t capture a frame for the crop preview.")?;
+            let size = (snapshot.width as u32, snapshot.height as u32);
+            if size != plan.display_size() {
+                return Err(
+                    "The displayed frame size doesn’t match the video’s crop coordinates.".into(),
+                );
+            }
+            Editor::video(snapshot, plan.grid())
+        })();
+        match result {
+            Ok(editor) => {
+                self.menu = None;
+                self.focus = None;
+                self.pending_click = None;
+                self.toast.0.clear();
+                self.editor = Some(editor);
+                self.video_edit = Some(VideoEdit {
+                    plan: std::sync::Arc::new(plan),
+                    was_paused,
+                });
+                Ok(())
+            }
+            Err(error) => {
+                if !was_paused {
+                    let _ = self.mpv.set("pause", "no");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn close_editor(&mut self, resume: bool) {
+        if let Some(video) = self.video_edit.take()
+            && resume
+            && !video.was_paused
+        {
+            let _ = self.mpv.set("pause", "no");
+        }
         self.editor = None;
         self.focus = None;
         self.pressed = None;
@@ -1771,10 +1862,23 @@ impl App {
         if editor.confirm_close && !matches!(edit, Edit::Close | Edit::KeepEditing) {
             return Ok(());
         }
+        if self.video_edit.is_some() {
+            match edit {
+                Edit::Close => self.close_editor(true),
+                Edit::Save => {
+                    editor.finish_drag();
+                    if editor.crop_bounds().is_some() {
+                        self.choose(Picker::SaveVideo);
+                    }
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
         match edit {
-            Edit::Close if !editor.changed || editor.confirm_close => self.close_photo_editor(),
+            Edit::Close if !editor.changed() || editor.confirm_close => self.close_editor(true),
             Edit::Close => {
-                editor.cancel_drag();
+                editor.finish_drag();
                 editor.confirm_close = true;
                 self.focus = None;
             }
@@ -1793,14 +1897,22 @@ impl App {
         }
         self.picker = true;
         let tx = self.tx.clone();
-        let photo = (picker == Picker::SavePhoto).then(|| Path::new(&self.media.path));
-        let name = photo.map(photo_edit::suggested_name);
+        let media = matches!(picker, Picker::SavePhoto | Picker::SaveVideo)
+            .then(|| Path::new(&self.media.path));
+        let name = match picker {
+            Picker::SavePhoto => media.map(photo_edit::suggested_name),
+            Picker::SaveVideo => self
+                .video_edit
+                .as_ref()
+                .map(|video| video.plan.suggested_name()),
+            _ => None,
+        };
         let recent = self
             .relink
             .as_ref()
             .filter(|_| picker == Picker::Locate)
             .and_then(|request| Path::new(&request.source).parent())
-            .or_else(|| photo.and_then(Path::parent))
+            .or_else(|| media.and_then(Path::parent))
             .filter(|path| path.is_dir())
             .map(Path::to_owned)
             .unwrap_or_else(|| self.recent.clone());
@@ -1812,6 +1924,36 @@ impl App {
 
     fn receive(&mut self, input: Input) {
         match input {
+            Input::VideoCropReady(id, result) => {
+                if self.video_inspection != Some(id) {
+                    return;
+                }
+                self.video_inspection = None;
+                if self.active_file == Some(id)
+                    && !self.picker
+                    && self.stream.is_none()
+                    && self.editor.is_none()
+                    && self.opening.is_none()
+                    && self.prepared_track.is_none()
+                    && let Err(error) = result.and_then(|plan| self.begin_video_editor(plan))
+                {
+                    self.note(error);
+                }
+            }
+            Input::VideoCropSaved(id, result) => {
+                if self.active_file == Some(id)
+                    && self.video_edit.is_some()
+                    && let Some(editor) = &mut self.editor
+                {
+                    editor.saving = false;
+                }
+                match result {
+                    Ok(path) => {
+                        self.note(format!("Saved {}", display_name(&path.to_string_lossy())))
+                    }
+                    Err(error) => self.note(error),
+                }
+            }
             Input::PhotoCopied(clipboard, result) => {
                 self.copying_photo = false;
                 self.photo_clipboard = clipboard;
@@ -1823,7 +1965,7 @@ impl App {
                 if let Some(editor) = &mut self.editor {
                     editor.saving = false;
                     if result.is_ok() {
-                        editor.changed = false;
+                        editor.mark_saved();
                     }
                 }
                 match result {
@@ -1952,6 +2094,21 @@ impl App {
                             });
                         }
                     }
+                    Picker::SaveVideo => {
+                        if let (Some(editor), Some(video), Some(id)) =
+                            (&mut self.editor, &self.video_edit, self.active_file)
+                            && let Some(bounds) = editor.crop_bounds()
+                        {
+                            editor.saving = true;
+                            let plan = std::sync::Arc::clone(&video.plan);
+                            let path = PathBuf::from(value);
+                            let tx = self.tx.clone();
+                            thread::spawn(move || {
+                                let result = plan.export(&path, bounds);
+                                let _ = tx.send(Input::VideoCropSaved(id, result));
+                            });
+                        }
+                    }
                     Picker::Load => match library::load(Path::new(value)) {
                         Ok(playlist) => {
                             self.open_files(playlist.files, OpenMode::Replace(playlist.current))
@@ -1972,6 +2129,7 @@ impl App {
         }
         let result = match action {
             Action::EditPhoto => self.open_photo_editor(),
+            Action::EditVideo => self.open_video_editor(),
             Action::CopyPhoto => self.copy_photo(),
             Action::PhotoEdit(edit) => self.edit_photo(edit),
             Action::Update => {
@@ -2398,6 +2556,10 @@ impl App {
             Action::Minimize => self.mpv.set("window-minimized", "yes"),
             Action::Maximize => self.mpv.command(&["cycle", "window-maximized"]),
             Action::Quit => {
+                if self.editor.as_ref().is_some_and(|editor| editor.saving) {
+                    self.note("Wait for the copy to finish saving.");
+                    return;
+                }
                 if self.watch.is_some() {
                     self.save_history(self.mpv.playback_position());
                 }
@@ -2584,7 +2746,7 @@ impl App {
                     if let Some((point, bounds)) = point {
                         editor.drag(point, bounds);
                     }
-                    editor.cancel_drag();
+                    editor.finish_drag();
                     self.pressed = None;
                 }
                 PointerEvent::Up => {
@@ -2602,7 +2764,7 @@ impl App {
                 }
                 PointerEvent::Cancel => {
                     self.pressed = None;
-                    editor.cancel_drag();
+                    editor.finish_drag();
                 }
             }
             return;
@@ -2681,8 +2843,9 @@ impl App {
         match event {
             Event::Shutdown => return false,
             Event::Start(id) => {
+                self.video_inspection = None;
                 if self.editor.is_some() {
-                    self.close_photo_editor();
+                    self.close_editor(false);
                 }
                 self.tone_ready = false;
                 if let Err(error) = self.update_tone_mapping() {
@@ -2995,6 +3158,7 @@ impl App {
                     "volume-down" | "wheel-down" => Action::Volume(-5),
                     "mute" => Action::Mute,
                     "captions" => Action::ToggleSubtitles,
+                    "undo-photo" if self.editor.is_some() => Action::PhotoEdit(Edit::Undo),
                     "copy-photo"
                         if self.media.kind == Kind::Image
                             && self.stream.is_none()
@@ -3155,7 +3319,7 @@ impl App {
             let rescale = backing_scale != self.timing.backing_scale;
             if let Some(editor) = &mut self.editor {
                 if resize || rescale {
-                    editor.cancel_drag();
+                    editor.finish_drag();
                 } else if let Some((point, bounds)) = timing
                     .mouse
                     .zip(self.frame.as_ref().and_then(|frame| frame.edit_bounds))
@@ -3608,6 +3772,8 @@ fn entry(
         photo_drag: None,
         photo_pan: [0.0; 2],
         editor: None,
+        video_edit: None,
+        video_inspection: None,
         copying_photo: false,
         photo_clipboard: None,
         pending_click: None,

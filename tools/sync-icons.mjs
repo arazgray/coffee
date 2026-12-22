@@ -9,6 +9,7 @@ const chrome = [
   'SkipBack', 'SkipForward', 'Tv', 'Volume2', 'VolumeX', 'X',
   'ChevronUp', 'Minus', 'Square', 'SquarePlay', 'Ellipsis',
   'Repeat', 'Crop', 'Pencil', 'FlipHorizontal2', 'FlipVertical2', 'Copy', 'Save',
+  'Undo2',
 ];
 function icon(name) {
   const children = lucide[name].map(([tag, attrs]) =>

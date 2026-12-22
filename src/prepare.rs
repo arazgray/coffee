@@ -380,27 +380,44 @@ const MAX_SIZE: &str =
 pub const HDR_CONVERT: &str = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable,zscale=t=bt709:m=bt709:r=limited";
 
 pub fn ffmpeg() -> Command {
-    let program = env::var_os("COFFEE_FFMPEG").map(PathBuf::from);
+    media_tool("ffmpeg", "COFFEE_FFMPEG")
+}
+
+pub fn ffprobe() -> Command {
+    media_tool("ffprobe", "COFFEE_FFPROBE")
+}
+
+fn media_tool(name: &str, override_name: &str) -> Command {
+    let file = format!("{name}{}", env::consts::EXE_SUFFIX);
+    let program = env::var_os(override_name).map(PathBuf::from).or_else(|| {
+        (name == "ffprobe")
+            .then(|| env::var_os("COFFEE_FFMPEG"))
+            .flatten()
+            .map(PathBuf::from)
+            .and_then(|path| path.parent().map(|parent| parent.join(&file)))
+            .filter(|path| path.is_file())
+    });
     #[cfg(target_os = "windows")]
     let program = program.or_else(|| {
         let bundled = env::current_exe()
             .ok()
-            .and_then(|exe| exe.parent().map(|dir| dir.join("ffmpeg.exe")));
+            .and_then(|exe| exe.parent().map(|dir| dir.join(&file)));
         if bundled.as_ref().is_some_and(|path| path.is_file()) {
             return bundled;
         }
         let msys = env::var_os("MSYS2_ROOT").unwrap_or_else(|| r"C:\msys64".into());
-        let path = PathBuf::from(msys).join(r"ucrt64\bin\ffmpeg.exe");
+        let path = PathBuf::from(msys).join(r"ucrt64\bin").join(&file);
         path.is_file().then_some(path)
     });
     #[cfg(target_os = "macos")]
     let program = program.or_else(|| {
-        ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
+        ["/opt/homebrew/bin", "/usr/local/bin"]
             .into_iter()
             .map(PathBuf::from)
+            .map(|dir| dir.join(&file))
             .find(|path| path.is_file())
     });
-    let cmd = Command::new(program.unwrap_or_else(|| "ffmpeg".into()));
+    let cmd = Command::new(program.unwrap_or_else(|| file.into()));
     #[cfg(windows)]
     let cmd = {
         use std::os::windows::process::CommandExt;

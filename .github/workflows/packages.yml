@@ -89,6 +89,9 @@ jobs:
           $Result = Start-Process $Setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$SetupDir`"" -Wait -PassThru
           if ($Result.ExitCode -ne 0) { exit $Result.ExitCode }
           & "$SetupDir\ffmpeg.exe" -version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & "$SetupDir\ffprobe.exe" -version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           foreach ($Fixture in 'animated.webp', 'grid.heic') {
             $Result = Start-Process "$SetupDir\Coffee.exe" -ArgumentList '--smoke-test', '--preload', "tests/fixtures/$Fixture" -Wait -PassThru -RedirectStandardOutput smoke.log

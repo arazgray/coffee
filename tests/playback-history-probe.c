@@ -36,6 +36,13 @@ int mpv_command(void *ctx, const char **args) {
         FILE *out = fopen(staging, "w");
         if (out) {
             fprintf(out, "%s %s %s %s\n", args[2], args[3], args[10], args[11]);
+            if (args[4][0] == '&') {
+                const unsigned char *pixels = (void *)strtoull(args[4] + 1, NULL, 10);
+                size_t w = strtoul(args[7], NULL, 10), h = strtoul(args[8], NULL, 10);
+                size_t stride = strtoul(args[9], NULL, 10);
+                const unsigned char *center = pixels + (h / 2) * stride + (w / 2) * 4;
+                fprintf(out, "%u %u %u\n", center[2], center[1], center[0]);
+            }
             fclose(out);
             rename(staging, editor);
         }

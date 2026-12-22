@@ -25,6 +25,7 @@ fn picker_filter(picker: crate::Picker) -> (&'static str, Vec<&'static str>) {
         Subtitles => ("Subtitle files", vec!["srt", "vtt", "ass", "ssa", "sub"]),
         Save => ("Coffee playlists", vec!["json"]),
         SavePhoto => ("PNG image", vec!["png"]),
+        SaveVideo => ("Video file", vec!["mp4", "mov", "mkv"]),
         Load => ("Playlists", vec!["json", "m3u", "m3u8", "xspf", "pls"]),
     }
 }
@@ -43,6 +44,11 @@ fn save_picker(
             "Save a photo copy · Coffee",
             name.unwrap_or("Photo-edited.png"),
             "*.png|PNG image",
+        )),
+        crate::Picker::SaveVideo => Some((
+            "Save a cropped video copy · Coffee",
+            name.unwrap_or("Video-cropped.mp4"),
+            "*.mp4 *.mov *.mkv|Video file",
         )),
         _ => None,
     }
@@ -66,7 +72,7 @@ pub fn pick(
         .add_filter(label, &extensions);
     let paths = match picker {
         Files | Add => base.add_filter("All files", &["*"]).pick_files(),
-        Save | SavePhoto => {
+        Save | SavePhoto | SaveVideo => {
             let (title, filename, _) = save_picker(picker, name).unwrap();
             base.set_title(title)
                 .set_file_name(filename)
@@ -398,7 +404,10 @@ fn mac_key_name(
         // Leave other system and menu shortcuts to Cocoa.
         if shift
             || control && command
-            || !matches!((control, chars), (_, "a" | "c" | "o" | "v") | (false, "q"))
+            || !matches!(
+                (control, chars),
+                (_, "a" | "c" | "o" | "v" | "z") | (false, "q")
+            )
         {
             return None;
         }
@@ -669,6 +678,7 @@ mod tests {
         assert_eq!(key(31, "o", false, false, true).as_deref(), Some("Meta+o"));
         assert_eq!(key(8, "c", false, false, true).as_deref(), Some("Meta+c"));
         assert_eq!(key(8, "c", false, true, false).as_deref(), Some("Ctrl+c"));
+        assert_eq!(key(6, "z", false, false, true).as_deref(), Some("Meta+z"));
         assert_eq!(key(9, "v", false, true, false).as_deref(), Some("Ctrl+v"));
         assert_eq!(key(46, "m", false, false, true), None);
         assert_eq!(key(122, "\u{f704}", false, false, false), None);

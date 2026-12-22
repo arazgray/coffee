@@ -341,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "coffee"
-version = "1.17.1"
+version = "1.18.0"
 dependencies = [
  "arboard",
  "ashpd",
