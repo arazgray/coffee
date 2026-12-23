@@ -53,6 +53,9 @@ def fixtures(root, modes):
         ffmpeg(photos / f"Shot {i}.jpg", "-f", "lavfi", "-i",
                f"{pattern}=s=4032x3024", "-vf", f"hue=h={i * 67}",
                "-frames:v", "1", "-threads", "1", "-q:v", "2")
+    if "photo" in modes:
+        ffmpeg(root / "editor.png", "-i", str(photos / "Shot 0.jpg"),
+               "-frames:v", "1", "-threads", "1")
     for i in range(4096):
         (large / f"Shot {i}.jpg").hardlink_to(photos / "Shot 0.jpg")
     ffmpeg(root / "clip.mp4", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=10",
@@ -267,9 +270,7 @@ def measure(binary, probe, root, host, modes):
             until(lambda: app.label("Slideshow"), "Large folder is not ready", 45)
             ms("photo.folder_4096_ready", start)
             metrics["photo.folder_4096_rss_mib"] = app.rss()
-        export = root / "edited.png"
-        export.unlink(missing_ok=True)
-        with player(binary, probe, root, [photo], export) as (_, app):
+        with player(binary, probe, root, [photo]) as (_, app):
             app.event("frame")
             until(lambda: app.label("Slideshow"), "Photo folder is not ready")
             time.sleep(.15)
@@ -300,6 +301,12 @@ def measure(binary, probe, root, host, modes):
             app.call("keypress", "LEFT")
             until(lambda: app.get("path") == str(photo), "First photo did not return")
             app.event("frame", start)
+        export = root / "edited.png"
+        auto_export = root / "editor-edited.png"
+        for output in (export, auto_export):
+            output.unlink(missing_ok=True)
+        with player(binary, probe, root, [root / "editor.png"], export) as (_, app):
+            app.event("frame")
             old = app.overlay_time()
             start = app.press("Edit")
             app.new_preview(old)
@@ -330,8 +337,9 @@ def measure(binary, probe, root, host, modes):
             app.new_preview(old)
             ms("edit.pencil_undo", start)
             start = app.press("Save copy")
-            until(lambda: app.label("Saved edited.png"), "PNG export did not finish")
-            assert export.stat().st_size > 0
+            until(lambda: app.label("Saved editor-edited.png") or app.label("Saved edited.png"),
+                  "PNG export did not finish")
+            assert (auto_export if auto_export.exists() else export).stat().st_size > 0
             ms("edit.png_export_12mp", start)
 
     if "video" in modes:

@@ -388,6 +388,7 @@ impl Engine {
         headless: bool,
         vulkan_device: Option<&str>,
         automatic_hwdec: &str,
+        cache: Option<crate::preload::Cache>,
     ) -> Result<Self, String> {
         Self::create_with_output(
             input_conf,
@@ -398,11 +399,12 @@ impl Engine {
             },
             vulkan_device,
             automatic_hwdec,
+            cache,
         )
     }
 
     pub fn soundtrack(path: &str, volume: f64, muted: bool) -> Result<Self, String> {
-        let mpv = Self::create_with_output(None, Output::Soundtrack, None, "auto-safe")?;
+        let mpv = Self::create_with_output(None, Output::Soundtrack, None, "auto-safe", None)?;
         mpv.set("volume", &volume.to_string())?;
         mpv.set("mute", if muted { "yes" } else { "no" })?;
         mpv.command(&["loadfile", path])?;
@@ -414,6 +416,7 @@ impl Engine {
         output: Output,
         vulkan_device: Option<&str>,
         automatic_hwdec: &str,
+        cache: Option<crate::preload::Cache>,
     ) -> Result<Self, String> {
         let api = Api::load()?;
         let handle = unsafe { (api.create)() };
@@ -427,7 +430,8 @@ impl Engine {
             source_error: RefCell::new(None),
             midi: RefCell::new(None),
             cancelled_source: Cell::new(false),
-            cache: (!matches!(output, Output::Soundtrack)).then(crate::preload::Cache::new),
+            cache: (!matches!(output, Output::Soundtrack))
+                .then(|| cache.unwrap_or_else(crate::preload::Cache::new)),
             stream_slot: Box::default(),
             photo_zoom: Cell::default(),
             hud_properties: RefCell::new(Default::default()),

@@ -9,6 +9,7 @@ use std::{
 #[derive(Clone, Copy, Default)]
 pub struct PanBounds {
     image: [f64; 2],
+    view: [f64; 2],
     limit: [f64; 2],
 }
 
@@ -22,7 +23,7 @@ impl PanBounds {
             (view[1] - margins[2] as f64 - margins[3] as f64).max(1.0),
         ];
         let limit = std::array::from_fn(|i| (image[i] - view[i]).max(0.0) / (2.0 * image[i]));
-        Self { image, limit }
+        Self { image, view, limit }
     }
 
     pub fn clamp(self, position: [f64; 2]) -> [f64; 2] {
@@ -33,6 +34,20 @@ impl PanBounds {
         self.clamp(std::array::from_fn(|i| {
             position[i] + delta[i] / self.image[i].max(1.0)
         }))
+    }
+
+    pub fn can_pan(self) -> bool {
+        self.limit.into_iter().any(|limit| limit > 0.0)
+    }
+
+    pub fn zoom_at(self, position: [f64; 2], cursor: [f64; 2], factor: f64) -> [f64; 2] {
+        std::array::from_fn(|i| {
+            let image = self.image[i].max(1.0);
+            let scaled = image * factor;
+            let limit = ((scaled - self.view[i]) / (scaled * 2.0)).max(0.0);
+            let offset = cursor[i] - self.view[i] / 2.0;
+            (position[i] + offset * (1.0 / scaled - 1.0 / image)).clamp(-limit, limit)
+        })
     }
 }
 
@@ -130,31 +145,26 @@ impl PhotoFolder {
             .map(PathBuf::as_path)
     }
 
-    pub fn preload_paths(&self) -> Vec<PathBuf> {
-        let neighborhood = std::iter::once(self.index)
-            .chain((1..=5).flat_map(|distance| {
-                [
-                    self.index.checked_sub(distance),
-                    self.index.checked_add(distance),
-                ]
-                .into_iter()
-                .flatten()
-                .filter(|&i| i < self.files.len())
-            }))
+    pub fn preload_paths(&self, direction: i32) -> Vec<PathBuf> {
+        let step = if direction < 0 { -1 } else { 1 };
+        let neighborhood = (1..=5)
+            .flat_map(|distance| [step * distance, -step * distance])
+            .filter_map(|offset| self.index.checked_add_signed(offset))
+            .filter(|&i| i < self.files.len())
             .collect::<Vec<_>>();
-        // Warm the current Live clip first, then the stills, then the clips
-        // belonging to the neighboring shots.
-        self.live_clip()
-            .map(Path::to_path_buf)
-            .into_iter()
-            .chain(neighborhood.iter().map(|&i| self.files[i].clone()))
-            .chain(
-                neighborhood
-                    .iter()
-                    .skip(1)
-                    .filter_map(|&i| self.live_clip_for(i).map(Path::to_path_buf)),
-            )
-            .collect()
+        // The current still was just read. Get the two likely next clicks
+        // off disk before refilling its private copy or warming Live clips.
+        let mut paths = Vec::with_capacity(neighborhood.len() * 2 + 2);
+        paths.extend(neighborhood.iter().take(2).map(|&i| self.files[i].clone()));
+        paths.extend(self.live_clip().map(Path::to_path_buf));
+        paths.extend(neighborhood.iter().skip(2).map(|&i| self.files[i].clone()));
+        paths.push(self.files[self.index].clone());
+        paths.extend(
+            neighborhood
+                .iter()
+                .filter_map(|&i| self.live_clip_for(i).map(Path::to_path_buf)),
+        );
+        paths
     }
 
     pub fn adjacent(&self, direction: i32) -> Option<&Path> {
@@ -180,6 +190,15 @@ mod tests {
         assert_eq!(actual.drag([0.0; 2], [400.0, 400.0]), [1.0 / 6.0, 0.125]);
         let fit = PanBounds::from_margins((800, 600), [0, 0, 100, 100]);
         assert_eq!(fit.drag([0.0; 2], [400.0, 400.0]), [0.0; 2]);
+    }
+
+    #[test]
+    fn wheel_zoom_stays_anchored_to_the_pointer_and_never_exposes_extra_edges() {
+        let fit = PanBounds::from_margins((800, 600), [0; 4]);
+        let pan = fit.zoom_at([0.0; 2], [600.0, 150.0], 2.0);
+        assert_eq!(pan, [-0.125, 0.125]);
+        assert_eq!(fit.zoom_at(pan, [800.0, 0.0], 0.5), [0.0; 2]);
+        assert!(!fit.can_pan());
     }
 
     #[test]
@@ -218,17 +237,19 @@ mod tests {
             fs::write(dir.join(format!("Shot {i}.MOV")), []).unwrap();
         }
         let mut folder = PhotoFolder::scan(dir.join("Shot 7.jpg").to_str().unwrap()).unwrap();
-        let paths = folder.preload_paths();
+        let paths = folder.preload_paths(1);
         assert_eq!(paths.len(), 22);
-        assert_eq!(paths[0], dir.join("Shot 7.MOV"));
-        assert_eq!(paths[1], dir.join("Shot 7.jpg"));
+        assert_eq!(paths[0], dir.join("Shot 8.jpg"));
+        assert_eq!(paths[1], dir.join("Shot 6.jpg"));
+        assert_eq!(paths[2], dir.join("Shot 7.MOV"));
+        assert_eq!(folder.preload_paths(-1)[0], dir.join("Shot 6.jpg"));
         for i in 0..15 {
             let expected = (2..=12).contains(&i);
             assert_eq!(paths.contains(&dir.join(format!("Shot {i}.jpg"))), expected);
             assert_eq!(paths.contains(&dir.join(format!("Shot {i}.MOV"))), expected);
         }
         assert!(folder.select(&dir.join("Shot 0.jpg")));
-        assert_eq!(folder.preload_paths().len(), 12);
+        assert_eq!(folder.preload_paths(1).len(), 12);
         assert_eq!(folder.next_slide(), Some(dir.join("Shot 1.jpg").as_path()));
         assert!(folder.select(&dir.join("Shot 14.jpg")));
         assert_eq!(folder.next_slide(), Some(dir.join("Shot 0.jpg").as_path()));

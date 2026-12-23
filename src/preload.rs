@@ -14,6 +14,8 @@ use std::{
 
 const BUDGET: usize = 256 * 1024 * 1024;
 const FILE_LIMIT: usize = 128 * 1024 * 1024;
+const STARTUP_MIN: u64 = 8 * 1024 * 1024;
+const READ_CHUNK: u64 = 1024 * 1024;
 
 pub struct Asset {
     bytes: Vec<u8>,
@@ -23,9 +25,14 @@ pub struct Asset {
 }
 
 impl Asset {
-    fn read(path: &Path, limit: usize) -> Option<Self> {
+    fn read(
+        path: &Path,
+        limit: usize,
+        minimum: u64,
+        mut keep_reading: impl FnMut() -> bool,
+    ) -> Option<Self> {
         let stamp = stamp(&path.metadata().ok()?)?;
-        if usize::try_from(stamp.0).ok()? > limit {
+        if !(minimum..=limit as u64).contains(&stamp.0) {
             return None;
         }
         let preview = crate::image_source::prepare_local(path).ok()?;
@@ -34,13 +41,29 @@ impl Asset {
         if !extension.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return None;
         }
-        let file = File::open(source).ok()?;
+        let mut file = File::open(source).ok()?;
         let size = usize::try_from(file.metadata().ok()?.len()).ok()?;
         if size > limit {
             return None;
         }
-        let mut bytes = Vec::with_capacity(size);
-        file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).ok()?;
+        let mut bounded = file.by_ref().take(limit as u64 + 1);
+        while keep_reading() {
+            if bounded
+                .by_ref()
+                .take(READ_CHUNK)
+                .read_to_end(&mut bytes)
+                .ok()?
+                < READ_CHUNK as usize
+                || bounded.limit() == 0
+            {
+                break;
+            }
+        }
+        if !keep_reading() {
+            return None;
+        }
         if bytes.is_empty() || bytes.len() > limit {
             return None;
         }
@@ -61,6 +84,8 @@ struct State {
     wanted: Vec<PathBuf>,
     cached: HashMap<PathBuf, Arc<Asset>>,
     attempted: HashSet<PathBuf>,
+    generation: u64,
+    startup: bool,
     stopped: bool,
 }
 
@@ -76,19 +101,38 @@ pub struct Cache {
 
 impl Cache {
     pub fn new() -> Self {
-        Self::with_budget(BUDGET)
+        Self::start(None)
     }
 
-    fn with_budget(budget: usize) -> Self {
+    pub fn for_startup(path: &str) -> Option<Self> {
+        let path = Path::new(path);
+        // Plain JPEG opens don't need a conversion, so this only overlaps
+        // disk I/O. Don't race two SVG/HEIF/WebP conversions at startup.
+        if !path.is_absolute()
+            || !path.extension().is_some_and(|ext| {
+                ["jpg", "jpeg", "jpe", "jfif"]
+                    .iter()
+                    .any(|jpeg| ext.eq_ignore_ascii_case(jpeg))
+            })
+        {
+            return None;
+        }
+        Some(Self::start(Some(path.to_owned())))
+    }
+
+    fn start(photo: Option<PathBuf>) -> Self {
+        let startup = photo.is_some();
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
-                wanted: Vec::new(),
+                wanted: photo.into_iter().collect(),
                 cached: HashMap::new(),
                 attempted: HashSet::new(),
+                generation: 0,
+                startup,
                 stopped: false,
             }),
             changed: Condvar::new(),
-            budget,
+            budget: BUDGET,
         });
         let worker = Arc::clone(&shared);
         if let Err(error) = thread::Builder::new()
@@ -102,11 +146,13 @@ impl Cache {
 
     pub fn plan(&self, wanted: Vec<PathBuf>) {
         let mut state = self.shared.state.lock().unwrap();
-        if state.wanted == wanted {
+        if !state.startup && state.wanted == wanted {
             return;
         }
         state.cached.retain(|path, _| wanted.contains(path));
         state.attempted.clear();
+        state.generation = state.generation.wrapping_add(1);
+        state.startup = false;
         state.wanted = wanted;
         drop(state);
         self.shared.changed.notify_one();
@@ -127,7 +173,7 @@ impl Drop for Cache {
 
 fn warm(shared: Arc<Shared>) {
     loop {
-        let (path, limit) = {
+        let (path, limit, generation, startup) = {
             let mut state = shared.state.lock().unwrap();
             let path = loop {
                 if state.stopped {
@@ -150,13 +196,35 @@ fn warm(shared: Arc<Shared>) {
                 .filter_map(|p| state.cached.get(p))
                 .map(|a| a.bytes.len())
                 .sum();
-            (path, shared.budget.saturating_sub(used).min(FILE_LIMIT))
+            (
+                path,
+                shared.budget.saturating_sub(used).min(FILE_LIMIT),
+                state.generation,
+                state.startup,
+            )
         };
+        let mut interrupted = false;
         let entry = if limit > 0 {
-            Asset::read(&path, limit)
+            Asset::read(&path, limit, if startup { STARTUP_MIN } else { 0 }, || {
+                let state = shared.state.lock().unwrap();
+                interrupted |= state.stopped
+                    || (state.generation != generation
+                        && state.wanted.iter().find(|&p| {
+                            !state.cached.contains_key(p) && !state.attempted.contains(p)
+                        }) != Some(&path));
+                !interrupted
+            })
         } else {
             None
         };
+        if interrupted {
+            continue;
+        }
+        if entry.is_none() && !startup {
+            // A whole ten-photo neighborhood can exceed the private cache.
+            // Warm the remainder in the system's reclaimable file cache.
+            warm_file_pages(&path);
+        }
         let mut state = shared.state.lock().unwrap();
         if state.stopped || !state.wanted.contains(&path) {
             continue;
@@ -186,6 +254,27 @@ fn warm(shared: Arc<Shared>) {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+fn warm_file_pages(path: &Path) {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    if let Ok(file) = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        && let Ok(meta) = file.metadata()
+        && let Some((bytes, _)) = stamp(&meta)
+        && bytes <= FILE_LIMIT as u64
+    {
+        // A hint, not a blocking fallback decode or an unbounded allocation.
+        unsafe {
+            libc::posix_fadvise(file.as_raw_fd(), 0, bytes as _, libc::POSIX_FADV_WILLNEED);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn warm_file_pages(_path: &Path) {}
 
 type Cookie = *mut c_void;
 type ReadFn = unsafe extern "C" fn(Cookie, *mut c_char, u64) -> i64;
@@ -294,6 +383,18 @@ unsafe extern "C" fn close(cookie: Cookie) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reprioritized_read_does_not_publish_a_partial_asset() {
+        let file = tempfile::Builder::new().suffix(".jpg").tempfile().unwrap();
+        file.as_file().set_len(READ_CHUNK * 2).unwrap();
+        let mut chunks = 0;
+        let asset = Asset::read(file.path(), (READ_CHUNK * 2) as usize, 0, || {
+            chunks += 1;
+            chunks == 1
+        });
+        assert!(asset.is_none());
+    }
 
     #[test]
     fn media_is_seekable_after_cache_slot_is_replaced() {

@@ -296,18 +296,40 @@ def check_repeat(player, fixture, root):
 
 def check_photo_editor(player, root, preview):
     source = root / "Edit me.png"
-    output = root / "Edited copy.png"
+    output = root / "Edit me-edited.png"
+    unexpected_picker = root / "Unexpected picker.png"
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=white:s=240x160",
                     "-frames:v", "1", "-threads", "1", source], check=True)
     original = source.read_bytes()
-    with player(source, wait_for_media=False, locate=output) as app:
+    with player(source, wait_for_media=False, locate=unexpected_picker) as app:
         wait(lambda: app.get("video-params") and app.label("Edit"), "Photo did not open")
+        dims = app.get("osd-dimensions")
+        center = (dims["w"] // 2, dims["h"] // 2)
+        app.call("mouse", *center)
+        app.call("keypress", "WHEEL_UP")
+        wait(lambda: app.get("video-zoom") > 0, "Mouse wheel did not zoom the photo")
+        wait(lambda: app.get("cursor-autohide") == "always", "Hand cursor did not replace the pointer")
+        app.drag(*center, center[0] + 60, center[1] + 40)
+        wait(lambda: abs(app.get("video-pan-y")) > .001, "Zoomed photo could not be dragged")
+        app.call("keypress", "WHEEL_DOWN")
+        wait(lambda: app.get("video-zoom") == 0, "Mouse wheel did not zoom back out")
+        wait(lambda: app.get("cursor-autohide") != "always", "Ordinary cursor did not return")
         app.click_pos(145, 145, 2)
         app.click("Copy image")
         wait(lambda: "Image copied to" in app.ass(), "Copying the photo failed")
         app.click("Edit")
         wait(preview.is_file, "Photo editor did not render")
         x, y, w, h = map(int, preview.read_text().splitlines()[0].split())
+        center = (x + w // 2, y + h // 2)
+        old = preview.read_text().splitlines()[0]
+        app.call("mouse", *center)
+        app.call("keypress", "WHEEL_UP")
+        wait(lambda: preview.read_text().splitlines()[0] != old, "Editor did not zoom")
+        stamp = preview.stat().st_mtime_ns
+        app.drag(*center, center[0] + 40, center[1] + 45)
+        wait(lambda: preview.stat().st_mtime_ns != stamp, "Editor view did not pan")
+        app.call("keypress", "WHEEL_DOWN")
+        wait(lambda: preview.read_text().splitlines()[0] == old, "Editor did not restore fit")
         app.click_pos(24, 22)  # Crop
         wait(lambda: app.label("Drag to select the area to keep"), "Crop tool did not open")
         app.drag(x + w // 4, y + h // 4, x + w * 3 // 4, y + h * 3 // 4)
@@ -347,8 +369,18 @@ def check_photo_editor(player, root, preview):
         wait(marked, "The second stroke did not reach the center")
         app.call("keypress", "Ctrl+c")
         wait(lambda: app.label("Image copied to clipboard."), "Ctrl+C did not copy the edited photo")
+        app.click("Discard")
+        for label in ("Keep editing", "Discard"):
+            button = wait(lambda: app.label(label), f"Discard prompt missing {label}")
+            assert int(button[2]) < 43, f"{label} was not in the top bar"
+        app.click("Keep editing")
+        assert marked(), "Keeping edits lost the pencil stroke"
         app.click("Save copy")
         wait(output.is_file, "Edited photo was not saved")
+        wait(lambda: app.label("Saved Edit me-edited.png"), "Save status did not appear")
+        assert not unexpected_picker.exists(), "Photo save opened the file picker"
+        app.click("Save copy")
+        wait((root / "Edit me-edited-2.png").is_file, "Second copy did not get a fresh name")
         assert source.read_bytes() == original, "The original image was changed"
         rgba = subprocess.check_output(["ffmpeg", "-v", "error", "-i", output, "-frames:v", "1",
                                         "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
@@ -363,7 +395,7 @@ def check_photo_editor(player, root, preview):
         wait(lambda: app.get("video-params") and app.label("Edit"), "Photo did not reopen")
         app.call("keypress", "Ctrl+c")
         wait(lambda: "Image copied to" in app.ass(), "Ctrl+C did not copy the unedited photo")
-    print("Verified photo copy, movable and resizable crop, rotate, flip, pencil, undo, and PNG export.")
+    print("Verified photo zoom and pan in both modes, crop, rotate, flip, undo, top-bar Discard, and direct PNG export.")
 
 
 def check_video_crop(player, root, preview):

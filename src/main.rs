@@ -57,7 +57,6 @@ enum Picker {
     SlideshowMusic,
     Subtitles,
     Save,
-    SavePhoto,
     SaveVideo,
     Load,
     Locate,
@@ -71,7 +70,7 @@ enum Input {
     #[cfg(target_os = "macos")]
     Quit,
     Picked(Picker, Result<Vec<String>, String>),
-    PhotoSaved(Result<PathBuf, String>),
+    PhotoSaved(Option<i64>, Result<photo_edit::SavedCopy, String>),
     PhotoCopied(Option<arboard::Clipboard>, Result<(), String>),
     VideoCropReady(i64, Result<video_crop::Plan, String>),
     VideoCropSaved(i64, Result<PathBuf, String>),
@@ -412,6 +411,8 @@ struct App {
     drag_origin: Option<(i32, i32)>,
     photo_drag: Option<PhotoDrag>,
     photo_pan: [f64; 2],
+    photo_zoom_steps: i32,
+    hand_cursor: bool,
     editor: Option<Editor>,
     video_inspection: Option<i64>,
     video_edit: Option<VideoEdit>,
@@ -443,6 +444,7 @@ struct App {
     slideshow_settings: slideshow::Settings,
     slideshow_music: Option<String>,
     photos: Option<PhotoFolder>,
+    photo_direction: i32,
     live: Option<LivePreview>,
     stream: Option<StreamInput>,
     history: History,
@@ -1006,7 +1008,7 @@ impl App {
         self.mpv.preload(
             self.photos
                 .as_ref()
-                .map(PhotoFolder::preload_paths)
+                .map(|folder| folder.preload_paths(self.photo_direction))
                 .unwrap_or_default(),
         );
     }
@@ -1447,6 +1449,7 @@ impl App {
             else {
                 return;
             };
+            self.photo_direction = direction;
             if let Err(error) = self.select_photo(path) {
                 self.note(error);
             }
@@ -1596,6 +1599,7 @@ impl App {
         }
         if let Some(path) = self.photos.as_ref().and_then(PhotoFolder::next_slide) {
             let path = path.to_string_lossy().into_owned();
+            self.photo_direction = 1;
             if let Err(error) = self.select_photo(path) {
                 self.stop_slideshow();
                 self.note(error);
@@ -1904,7 +1908,17 @@ impl App {
                 self.focus = None;
             }
             Edit::KeepEditing => editor.confirm_close = false,
-            Edit::Save if editor.crop_size().is_none() => self.choose(Picker::SavePhoto),
+            Edit::Save if editor.crop_size().is_none() => {
+                editor.finish_drag();
+                editor.saving = true;
+                let pixels = editor.pixels();
+                let path = PathBuf::from(&self.media.path);
+                let id = self.active_file;
+                let tx = self.tx.clone();
+                thread::spawn(move || {
+                    let _ = tx.send(Input::PhotoSaved(id, photo_edit::save_copy(&path, &pixels)));
+                });
+            }
             Edit::Copy if editor.crop_size().is_none() => return self.copy_photo(),
             Edit::Save | Edit::Copy => {}
             _ => editor.apply(edit)?,
@@ -1918,10 +1932,8 @@ impl App {
         }
         self.picker = true;
         let tx = self.tx.clone();
-        let media = matches!(picker, Picker::SavePhoto | Picker::SaveVideo)
-            .then(|| Path::new(&self.media.path));
+        let media = (picker == Picker::SaveVideo).then(|| Path::new(&self.media.path));
         let name = match picker {
-            Picker::SavePhoto => media.map(photo_edit::suggested_name),
             Picker::SaveVideo => self
                 .video_edit
                 .as_ref()
@@ -1983,17 +1995,27 @@ impl App {
                     result.map_or_else(|error| error, |()| "Image copied to clipboard.".into()),
                 );
             }
-            Input::PhotoSaved(result) => {
-                if let Some(editor) = &mut self.editor {
+            Input::PhotoSaved(id, result) => {
+                if self.active_file == id
+                    && let Some(editor) = &mut self.editor
+                    && editor.saving
+                    && !editor.video_crop()
+                {
                     editor.saving = false;
                     if result.is_ok() {
                         editor.mark_saved();
                     }
                 }
                 match result {
-                    Ok(path) => {
-                        self.note(format!("Saved {}", display_name(&path.to_string_lossy())))
-                    }
+                    Ok(copy) => self.note(format!(
+                        "Saved {}{}",
+                        display_name(&copy.path.to_string_lossy()),
+                        if copy.png_fallback {
+                            " (PNG fallback)"
+                        } else {
+                            ""
+                        },
+                    )),
                     Err(error) => self.note(error),
                 }
             }
@@ -2102,18 +2124,6 @@ impl App {
                             Ok(path) => self
                                 .note(format!("Saved {}", display_name(&path.to_string_lossy()))),
                             Err(e) => self.note(e),
-                        }
-                    }
-                    Picker::SavePhoto => {
-                        if let Some(editor) = &mut self.editor {
-                            editor.saving = true;
-                            let pixels = editor.pixels();
-                            let path = PathBuf::from(value);
-                            let tx = self.tx.clone();
-                            thread::spawn(move || {
-                                let _ = tx
-                                    .send(Input::PhotoSaved(photo_edit::save_copy(&path, &pixels)));
-                            });
                         }
                     }
                     Picker::SaveVideo => {
@@ -2365,9 +2375,13 @@ impl App {
             Action::PlayPrepared => self.play_prepared(),
             Action::PlayOriginal => self.play_original(),
             Action::PhotoZoom(zoom) => {
-                if self.zoom != zoom {
+                if self.zoom != zoom || self.photo_zoom_steps != 0 {
                     self.photo_drag = None;
                     self.set_photo_pan([0.0; 2]);
+                    if self.photo_zoom_steps != 0 {
+                        let _ = self.mpv.set("file-local-options/video-zoom", "0");
+                        self.photo_zoom_steps = 0;
+                    }
                 }
                 self.zoom = zoom;
                 self.mpv.photo_zoom(zoom, self.media.kind == Kind::Image)
@@ -2741,6 +2755,87 @@ impl App {
         self.set_photo_pan(position);
     }
 
+    fn wheel_photo(&mut self, direction: i32) -> bool {
+        if self.media.kind != Kind::Image || self.menu.is_some() || self.stream.is_some() {
+            return false;
+        }
+        let Some(point) = mouse_position(&self.mpv) else {
+            return true;
+        };
+        if let Some(editor) = &mut self.editor {
+            if !self.picker
+                && let Some(view) = self.frame.as_ref().and_then(|frame| frame.edit_bounds)
+            {
+                editor.zoom_at(point, view, direction);
+            }
+            return true;
+        }
+        if self.picker
+            || self.photo_switch.is_some()
+            || self.photo_drag.is_some()
+            || self.photo_transition.is_some()
+            || self
+                .frame
+                .as_ref()
+                .is_none_or(|frame| frame.at(point) != Action::ClickStage)
+        {
+            return true;
+        }
+        let lower = if self.zoom == PhotoZoom::Fit { 0 } else { -15 };
+        let steps = (self.photo_zoom_steps + direction).clamp(lower, 20);
+        if steps != self.photo_zoom_steps {
+            let factor = (f64::from(steps - self.photo_zoom_steps) / 5.0).exp2();
+            let cursor = [f64::from(point.0), f64::from(point.1)];
+            let pan = self
+                .timing
+                .pan_bounds
+                .zoom_at(self.photo_pan, cursor, factor);
+            match self.mpv.set(
+                "file-local-options/video-zoom",
+                &(f64::from(steps) / 5.0).to_string(),
+            ) {
+                Ok(()) => {
+                    self.photo_zoom_steps = steps;
+                    self.set_photo_pan(pan);
+                }
+                Err(error) => self.note(error),
+            }
+        }
+        true
+    }
+
+    fn draw_pan_cursor(&mut self, frame: &mut ui::Frame) {
+        let grabbing =
+            self.photo_drag.is_some() || self.editor.as_ref().is_some_and(Editor::panning);
+        let point = self.timing.mouse.filter(|&point| {
+            if let Some(editor) = &self.editor {
+                return !self.picker
+                    && (editor.panning()
+                        || frame
+                            .edit_bounds
+                            .is_some_and(|view| editor.can_pan(point, view)));
+            }
+            self.media.kind == Kind::Image
+                && self.photo_switch.is_none()
+                && self.menu.is_none()
+                && self.stream.is_none()
+                && !self.picker
+                && (self.photo_drag.is_some()
+                    || (self.timing.pan_bounds.can_pan() && frame.at(point) == Action::ClickStage))
+        });
+        if point.is_some() != self.hand_cursor {
+            let value = if point.is_some() { "always" } else { "3000" };
+            if self.mpv.set("cursor-autohide", value).is_ok() {
+                self.hand_cursor = point.is_some();
+            }
+        }
+        if self.hand_cursor
+            && let Some(point) = point
+        {
+            frame.hand_cursor(point, grabbing);
+        }
+    }
+
     fn pointer(&mut self, event: PointerEvent) {
         self.hovered = Instant::now();
         let mouse = mouse_position(&self.mpv);
@@ -2802,6 +2897,7 @@ impl App {
                     }
                     Some(Action::ClickStage)
                         if self.media.kind == Kind::Image
+                            && self.timing.pan_bounds.can_pan()
                             && self.photo_switch.is_none()
                             && self.menu.is_none()
                             && self.stream.is_none() =>
@@ -2911,6 +3007,7 @@ impl App {
                 }
                 self.photo_drag = None;
                 self.photo_pan = [0.0; 2];
+                self.photo_zoom_steps = 0;
                 if self
                     .photo_transition
                     .as_ref()
@@ -3158,6 +3255,12 @@ impl App {
                         return true;
                     }
                     "enter" | "space" if self.activate_focus() => return true,
+                    "wheel-up" | "wheel-down"
+                        if self.wheel_photo(if name == "wheel-up" { 1 } else { -1 }) =>
+                    {
+                        self.hovered = Instant::now();
+                        return true;
+                    }
                     _ => {}
                 }
                 let action = match name.as_str() {
@@ -3453,7 +3556,7 @@ impl App {
                 self.seek_preview
                     .update(&self.mpv, request, self.timing.duration, preview_allowed);
             let update_version = self.update.as_ref().map(updates::Update::version);
-            let frame = ui::draw(View {
+            let mut frame = ui::draw(View {
                 w,
                 h,
                 backing_scale,
@@ -3516,7 +3619,7 @@ impl App {
                 subtitle_font: self.subtitles.font.as_deref(),
                 font_catalog: &self.fonts,
                 font_query: &self.font_query,
-                photo_zoom: self.zoom,
+                photo_zoom: (self.photo_zoom_steps == 0).then_some(self.zoom),
                 slideshow_playing: self.slideshow.is_some(),
                 slideshow_settings: self.slideshow_settings,
                 slideshow_music: self.slideshow_music.as_deref(),
@@ -3580,6 +3683,7 @@ impl App {
             if let Some(editor) = &mut self.editor {
                 editor.render(&self.mpv, frame.edit_bounds);
             }
+            self.draw_pan_cursor(&mut frame);
             logo.show(&self.mpv, frame.logo_bounds());
             if let Some(end) = self.focus_after_scroll.take() {
                 let targets = frame.focus_targets(false);
@@ -3617,7 +3721,7 @@ impl App {
 }
 
 fn smoke(path: &str, cached: bool) -> Result<(), String> {
-    let mpv = Engine::create(None, true, None, "auto-safe")?;
+    let mpv = Engine::create(None, true, None, "auto-safe", None)?;
     let path = library::normalize(path).ok_or("Not a playable path")?;
     if cached {
         let source = Path::new(&path);
@@ -3722,6 +3826,9 @@ fn entry(
         mode,
     );
     let photo = (request.files.is_empty() && !photos.is_empty()).then(|| photos.remove(0));
+    // Let the disk start reading while the graphics backend initializes.
+    // Don't wait for this read: mpv can still open the original normally.
+    let photo_cache = photo.as_deref().and_then(preload::Cache::for_startup);
     let root = launch::runtime_dir().map_err(|error| error.to_string())?;
     let playback = if photo.is_none() {
         launch::Playback::open(&root, &request).map_err(|error| error.to_string())?
@@ -3755,6 +3862,7 @@ fn entry(
         false,
         devices.renderer.as_deref(),
         devices.automatic_hwdec(),
+        photo_cache,
     )?;
     mpv.watch_playlist()?;
     mpv.watch_hud();
@@ -3812,6 +3920,8 @@ fn entry(
         drag_origin: None,
         photo_drag: None,
         photo_pan: [0.0; 2],
+        photo_zoom_steps: 0,
+        hand_cursor: false,
         editor: None,
         video_edit: None,
         video_inspection: None,
@@ -3843,6 +3953,7 @@ fn entry(
         slideshow_settings: slideshow::Settings::load(),
         slideshow_music: None,
         photos: None,
+        photo_direction: 1,
         live: None,
         stream: None,
         history,

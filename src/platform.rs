@@ -24,7 +24,6 @@ fn picker_filter(picker: crate::Picker) -> (&'static str, Vec<&'static str>) {
         SlideshowMusic => ("Audio files", AUDIO_EXTENSIONS.split_whitespace().collect()),
         Subtitles => ("Subtitle files", vec!["srt", "vtt", "ass", "ssa", "sub"]),
         Save => ("Coffee playlists", vec!["json"]),
-        SavePhoto => ("PNG image", vec!["png"]),
         SaveVideo => ("Video file", vec!["mp4", "mov", "mkv"]),
         Load => ("Playlists", vec!["json", "m3u", "m3u8", "xspf", "pls"]),
     }
@@ -39,11 +38,6 @@ fn save_picker(
             "Save playlist · Coffee",
             "Playlist.coffee.json",
             "*.coffee.json|Coffee playlists",
-        )),
-        crate::Picker::SavePhoto => Some((
-            "Save a photo copy · Coffee",
-            name.unwrap_or("Photo-edited.png"),
-            "*.png|PNG image",
         )),
         crate::Picker::SaveVideo => Some((
             "Save a cropped video copy · Coffee",
@@ -72,7 +66,7 @@ pub fn pick(
         .add_filter(label, &extensions);
     let paths = match picker {
         Files | Add => base.add_filter("All files", &["*"]).pick_files(),
-        Save | SavePhoto | SaveVideo => {
+        Save | SaveVideo => {
             let (title, filename, _) = save_picker(picker, name).unwrap();
             base.set_title(title)
                 .set_file_name(filename)

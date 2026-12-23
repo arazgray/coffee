@@ -1,0 +1,120 @@
+name: Stage Coffee release assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing draft release tag
+        required: true
+        type: string
+      package_run:
+        description: Package workflow run ID for the tagged commit
+        required: true
+        type: string
+      apple_silicon_run:
+        description: Optional macOS 26 retry run ID for the same commit
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: release-assets-${{ inputs.tag }}
+
+jobs:
+  stage:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+      PACKAGE_RUN: ${{ inputs.package_run }}
+      ARM_RUN: ${{ inputs.apple_silicon_run || inputs.package_run }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: Verify the draft and package builds
+        run: |
+          set -euo pipefail
+          version="$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$TAG" = "v${version%.0}"
+          [[ "$PACKAGE_RUN" =~ ^[0-9]+$ && "$ARM_RUN" =~ ^[0-9]+$ ]]
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          sha="$(git rev-parse HEAD)"
+          gh run view "$PACKAGE_RUN" --json headSha,jobs,workflowName > "$RUNNER_TEMP/package-run.json"
+          gh run view "$ARM_RUN" --json headSha,jobs,workflowName > "$RUNNER_TEMP/arm-run.json"
+          python3 - "$sha" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+
+          def jobs(name):
+              run = json.loads((Path(os.environ["RUNNER_TEMP"]) / name).read_bytes())
+              assert run["headSha"] == sys.argv[1]
+              assert run["workflowName"] == "Build Coffee packages"
+              return {job["name"]: job["conclusion"] for job in run["jobs"]}
+
+          main = jobs("package-run.json")
+          for name in ("linux (ubuntu-24.04, x86_64)", "linux (ubuntu-24.04-arm, aarch64)",
+                       "macos (macos-15-intel, x86_64)", "windows"):
+              assert main.get(name) == "success", name
+          arm = jobs("arm-run.json")
+          runner = "macos-15" if os.environ["ARM_RUN"] == os.environ["PACKAGE_RUN"] else "macos-26"
+          assert arm.get(f"macos ({runner}, arm64)") == "success", arm
+          PY
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          run-id: ${{ inputs.package_run }}
+          github-token: ${{ github.token }}
+          path: packages
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          run-id: ${{ inputs.apple_silicon_run || inputs.package_run }}
+          github-token: ${{ github.token }}
+          name: macos-arm64
+          path: apple-silicon
+      - name: Stage and verify assets
+        run: |
+          set -euo pipefail
+          version="$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)"
+          mkdir release
+          for pair in x86_64:amd64 aarch64:arm64; do
+              arch="${pair%:*}"
+              deb="${pair#*:}"
+              mv "packages/linux-$arch/coffee-$version-$deb.deb" \
+                  "packages/linux-$arch/coffee-$version-linux-$arch.tar.gz" \
+                  "packages/linux-$arch/coffee-media-player-$version-1.$arch.rpm" release/
+              test "$(dpkg-deb -f "release/coffee-$version-$deb.deb" Version)" = "$version"
+          done
+          mv "apple-silicon/coffee-$version-macos-arm64.zip" \
+              "packages/macos-x86_64/coffee-$version-macos-x86_64.zip" release/
+          for suffix in .zip -setup.exe -runtime-sources.zip; do
+              mv "packages/windows-x86_64/coffee-$version-windows-x86_64$suffix" release/
+          done
+          python3 - "$version" <<'PY'
+          from plistlib import loads
+          from struct import unpack_from
+          from sys import argv
+          from zipfile import ZipFile
+
+          version = argv[1]
+          for arch, cpu in [("arm64", 0x0100000C), ("x86_64", 0x01000007)]:
+              with ZipFile(f"release/coffee-{version}-macos-{arch}.zip") as package:
+                  base = "Coffee.app/Contents/"
+                  plist = loads(package.read(base + "Info.plist"))
+                  assert plist["CFBundleShortVersionString"] == version
+                  exe = package.read(base + "MacOS/" + plist["CFBundleExecutable"])
+                  assert unpack_from("<II", exe) == (0xFEEDFACF, cpu)
+                  assert package.read(base + "Resources/" + plist["CFBundleIconFile"] + ".icns").startswith(b"icns")
+          PY
+          sed -E "s|\((performance-[a-zA-Z0-9.-]+\.json)\)|\(https://github.com/$GITHUB_REPOSITORY/blob/$TAG/docs/\1\)|g" \
+              docs/performance.md > "release/Coffee-${TAG#v}-performance.md"
+          cd release
+          LC_ALL=C sha256sum -- * > "$RUNNER_TEMP/coffee-checksums"
+          cp "$RUNNER_TEMP/coffee-checksums" SHA256SUMS.txt
+          test "$(wc -l < SHA256SUMS.txt)" -eq 12
+          sha256sum -c SHA256SUMS.txt
+      - name: Upload to the draft
+        run: gh release upload "$TAG" release/*

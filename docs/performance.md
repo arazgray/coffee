@@ -1,18 +1,19 @@
-# Coffee 1.19 performance benchmark
+# Coffee 1.20 performance benchmark
 
-## Coffee 1.19 vs. 1.18.1
+## Performance changes compared with Coffee 1.18.1
 
 Baseline: `v1.18.1` (`7f63348`). Both executables were built with
 `cargo build --release --locked`. Five measured samples per build after a
 warmup, on an Intel Core i7-8550U with Linux x86-64, Xvfb, libmpv 0.41.0, and
 FFmpeg 8.1.2. The numbers below are medians in milliseconds unless marked
 otherwise. The [raw samples](performance-1.19-samples.json) label the two
-builds `before` and `after`. The 1.19 build (`18c1f77`) includes the fix for
-cached photos in large folders and predates moving the buttons into the top bar.
+builds `before` and `after`. The development build (`18c1f77` in the tables)
+includes the performance changes and the fix for cached photos in large
+folders. It predates the 1.20 top bar and photo editing changes.
 
 ### Launch to the first HUD or playback frame
 
-| Workload | 1.18.1 | 1.19 |
+| Workload | 1.18.1 | Optimized |
 | --- | ---: | ---: |
 | Empty window | 743 | 620 |
 | Start of libmpv initialization | 289 | 200 |
@@ -32,7 +33,7 @@ cached photos in large folders and predates moving the buttons into the top bar.
 
 ### Photos and editing
 
-| Workload | 1.18.1 | 1.19 |
+| Workload | 1.18.1 | Optimized |
 | --- | ---: | ---: |
 | Open a 4,096-item photo folder | 1,208 | 995 |
 | Next photo | 81.3 | 95.0 |
@@ -55,7 +56,7 @@ cached photos in large folders and predates moving the buttons into the top bar.
 
 ### Queues, video and resources
 
-| Workload | 1.18.1 | 1.19 |
+| Workload | 1.18.1 | Optimized |
 | --- | ---: | ---: |
 | Import 1,000 playlist entries | 184.8 | 50.5 |
 | Import playlist to first video frame | 1,516 | 396 |
@@ -95,7 +96,7 @@ warming the thumbnail index as soon as the first video frame arrived.
 It reduced the first-thumbnail median from
 133 ms to 126 ms, but raised the worst sample from 161 ms to 213 ms and
 increased median exact-seek time from 156 ms to 176 ms. That experiment
-didn't ship in 1.19.
+didn’t ship.
 
 The startup path no longer spawns `vulkaninfo` or loads mpv's unused built-in
 UI scripts. On a detected Intel/AMD display GPU without Vulkan Video, Auto
@@ -107,6 +108,17 @@ rotations use tiles, and crop dragging reuses the scaled background. Video
 crop reuses unchanged inspection results without skipping export validation.
 SVG loads fonts on demand and HDR writes the same decimal LUT values with a
 fixed-width formatter.
+
+## Large JPEG follow-up
+
+The [three paired runs](performance-large-jpeg-samples.json) compared the
+development build before and after the album read-ahead changes, before the
+editor changes. A cold open of a 39 MB, 60-megapixel JPEG on an external
+spinning USB drive fell from **2.25 s to 1.90 s**. The first Next click went
+from **1.32 s to 1.23 s**, and subsequent switches to photos already in
+memory took **1.10 s vs. 1.06 s**. These are full-resolution frames.
+Read-ahead overlaps disk work but does not cache decoded 60-megapixel
+frames.
 
 ## Reproduce
 

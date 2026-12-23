@@ -1,0 +1,270 @@
+{
+  "coffee-1.19-album-baseline": [
+    [
+      {
+        "action": "launch",
+        "index": 14,
+        "ms": 2246.283158,
+        "ram": false
+      },
+      {
+        "action": "next",
+        "index": 15,
+        "ms": 1318.380618,
+        "ram": false
+      },
+      {
+        "action": "next",
+        "index": 16,
+        "ms": 1094.908498,
+        "ram": true
+      },
+      {
+        "action": "next",
+        "index": 17,
+        "ms": 1116.615829,
+        "ram": true
+      },
+      {
+        "action": "prev",
+        "index": 16,
+        "ms": 981.439535,
+        "ram": true
+      },
+      {
+        "action": "prev",
+        "index": 15,
+        "ms": 1062.895512,
+        "ram": true
+      },
+      {
+        "action": "prev",
+        "index": 14,
+        "ms": 1046.764503,
+        "ram": true
+      }
+    ],
+    [
+      {
+        "action": "launch",
+        "index": 14,
+        "ms": 2187.481361,
+        "ram": false
+      },
+      {
+        "action": "next",
+        "index": 15,
+        "ms": 1616.609709,
+        "ram": false
+      },
+      {
+        "action": "next",
+        "index": 16,
+        "ms": 1114.825164,
+        "ram": true
+      },
+      {
+        "action": "next",
+        "index": 17,
+        "ms": 1078.523921,
+        "ram": true
+      },
+      {
+        "action": "prev",
+        "index": 16,
+        "ms": 1007.662765,
+        "ram": true
+      },
+      {
+        "action": "prev",
+        "index": 15,
+        "ms": 1053.717336,
+        "ram": true
+      },
+      {
+        "action": "prev",
+        "index": 14,
+        "ms": 1098.192767,
+        "ram": true
+      }
+    ],
+    [
+      {
+        "action": "launch",
+        "index": 14,
+        "ms": 2365.980137,
+        "ram": false
+      },
+      {
+        "action": "next",
+        "index": 15,
+        "ms": 1288.436768,
+        "ram": false
+      },
+      {
+        "action": "next",
+        "index": 16,
+        "ms": 1073.667253,
+        "ram": true
+      },
+      {
+        "action": "next",
+        "index": 17,
+        "ms": 1222.818497,
+        "ram": true
+      },
+      {
+        "action": "prev",
+        "index": 16,
+        "ms": 1228.360436,
+        "ram": true
+      },
+      {
+        "action": "prev",
+        "index": 15,
+        "ms": 1137.19303,
+        "ram": true
+      },
+      {
+        "action": "prev",
+        "index": 14,
+        "ms": 1175.707485,
+        "ram": true
+      }
+    ]
+  ],
+  "coffee-large-installed": [
+    [
+      {
+        "action": "launch",
+        "index": 14,
+        "ms": 1900.592031,
+        "ram": true
+      },
+      {
+        "action": "next",
+        "index": 15,
+        "ms": 1138.426969,
+        "ram": false
+      },
+      {
+        "action": "next",
+        "index": 16,
+        "ms": 993.907071,
+        "ram": true
+      },
+      {
+        "action": "next",
+        "index": 17,
+        "ms": 1127.816954,
+        "ram": true
+      },
+      {
+        "action": "prev",
+        "index": 16,
+        "ms": 948.437682,
+        "ram": true
+      },
+      {
+        "action": "prev",
+        "index": 15,
+        "ms": 989.274289,
+        "ram": true
+      },
+      {
+        "action": "prev",
+        "index": 14,
+        "ms": 1084.667057,
+        "ram": true
+      }
+    ],
+    [
+      {
+        "action": "launch",
+        "index": 14,
+        "ms": 1816.62948,
+        "ram": true
+      },
+      {
+        "action": "next",
+        "index": 15,
+        "ms": 1266.307998,
+        "ram": false
+      },
+      {
+        "action": "next",
+        "index": 16,
+        "ms": 1051.249152,
+        "ram": true
+      },
+      {
+        "action": "next",
+        "index": 17,
+        "ms": 1100.158766,
+        "ram": true
+      },
+      {
+        "action": "prev",
+        "index": 16,
+        "ms": 1008.991638,
+        "ram": true
+      },
+      {
+        "action": "prev",
+        "index": 15,
+        "ms": 991.452347,
+        "ram": true
+      },
+      {
+        "action": "prev",
+        "index": 14,
+        "ms": 1062.331292,
+        "ram": true
+      }
+    ],
+    [
+      {
+        "action": "launch",
+        "index": 14,
+        "ms": 2410.139786,
+        "ram": true
+      },
+      {
+        "action": "next",
+        "index": 15,
+        "ms": 1226.38113,
+        "ram": true
+      },
+      {
+        "action": "next",
+        "index": 16,
+        "ms": 1100.253625,
+        "ram": true
+      },
+      {
+        "action": "next",
+        "index": 17,
+        "ms": 1260.158988,
+        "ram": true
+      },
+      {
+        "action": "prev",
+        "index": 16,
+        "ms": 1071.010764,
+        "ram": true
+      },
+      {
+        "action": "prev",
+        "index": 15,
+        "ms": 1047.940205,
+        "ram": true
+      },
+      {
+        "action": "prev",
+        "index": 14,
+        "ms": 1157.049189,
+        "ram": true
+      }
+    ]
+  ]
+}

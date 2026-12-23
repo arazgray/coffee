@@ -171,17 +171,16 @@ impl Selection {
         changed
     }
 
-    pub fn draw(&self, preview: &mut Pixmap, size: (u32, u32)) {
+    pub fn draw(&self, preview: &mut Pixmap, (sx, sy): (f32, f32), (dx, dy): (f32, f32)) {
         let Some((x, y, w, h)) = self.rect() else {
             return;
         };
         let (pw, ph) = (preview.width() as f32, preview.height() as f32);
-        let (sx, sy) = (pw / size.0 as f32, ph / size.1 as f32);
         let (l, t, r, b) = (
-            x as f32 * sx,
-            y as f32 * sy,
-            (x + w) as f32 * sx,
-            (y + h) as f32 * sy,
+            x as f32 * sx + dx,
+            y as f32 * sy + dy,
+            (x + w) as f32 * sx + dx,
+            (y + h) as f32 * sy + dy,
         );
         let mut paint = Paint::default();
         let mut fill = |(x1, y1, x2, y2), gray, alpha| {
@@ -222,6 +221,9 @@ impl Selection {
             .into_iter()
             .chain(mids.into_iter().filter(|_| r - l > 24.0 && b - t > 24.0))
         {
+            if !(0.0..=pw).contains(&x) || !(0.0..=ph).contains(&y) {
+                continue;
+            }
             let cx = x.clamp(4.0_f32.min(pw / 2.0), (pw - 4.0).max(pw / 2.0));
             let cy = y.clamp(4.0_f32.min(ph / 2.0), (ph - 4.0).max(ph / 2.0));
             fill((cx - 4.0, cy - 4.0, cx + 4.0, cy + 4.0), 25, 255);

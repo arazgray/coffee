@@ -2,7 +2,7 @@ use crate::{
     fonts::Catalog,
     gpu::{DecodeChoice, DecoderGpu},
     history::Bookmark,
-    photo_edit::{self, Edit, Editor, Tool},
+    photo_edit::{self, Edit, EditViewport, Editor, Tool},
     prepare::{Method, Status},
     scale::{PERCENT, pixels},
     slideshow::{self, Transition},
@@ -257,7 +257,7 @@ pub struct Frame {
     row_hits: Option<(usize, usize)>,
     logo: Option<Rect>,
     pub menu_scroll: Option<(usize, usize)>,
-    pub edit_bounds: Option<crate::crop::Bounds>,
+    pub edit_bounds: Option<EditViewport>,
 }
 
 impl Frame {
@@ -283,6 +283,17 @@ impl Frame {
     }
     pub fn resolution(&self) -> (i32, i32) {
         self.layout.logical
+    }
+
+    pub fn hand_cursor(&mut self, point: (i32, i32), grabbing: bool) {
+        let (x, y) = floor(self.layout.logical_point(point));
+        let ((x, y), (sx, sy)) = self.layout.pixel_aligned_icon((x, y), 20);
+        let icon = if grabbing { "HandGrab" } else { "Hand" };
+        let _ = writeln!(
+            self.ass,
+            "{{\\an7\\pos({x:.3},{y:.3})\\fscx{sx:.3}\\fscy{sy:.3}\\bord1.3\\shad0\\1c&HFFFFFF&\\3c&H191919&\\p6}}{}{{\\p0}}",
+            icon_path(icon, 20)
+        );
     }
 
     pub fn logo_bounds(&self) -> Option<crate::crop::Bounds> {
@@ -388,13 +399,13 @@ impl Frame {
             Action::PhotoEdit(Edit::RotateRight) => "Rotate right",
             Action::PhotoEdit(Edit::FlipHorizontal) => "Flip horizontally",
             Action::PhotoEdit(Edit::FlipVertical) => "Flip vertically",
-            Action::PhotoEdit(Edit::Close) => "Close photo editor",
+            Action::PhotoEdit(Edit::Close) => "Discard and close editor",
             Action::PhotoEdit(Edit::Copy) if cfg!(target_os = "macos") => "Copy image · Cmd+C",
             Action::PhotoEdit(Edit::Copy) => "Copy image · Ctrl+C",
             Action::PhotoEdit(Edit::Save) if v.editor.is_some_and(Editor::video_crop) => {
                 "Save crop without re-encoding"
             }
-            Action::PhotoEdit(Edit::Save) => "Save a PNG copy",
+            Action::PhotoEdit(Edit::Save) => "Save a copy beside this photo",
             Action::PhotoEdit(Edit::Color(index)) => photo_edit::COLORS[*index].0,
             Action::Mute if v.muted => "Unmute · M",
             Action::Mute => "Mute · M",
@@ -713,7 +724,7 @@ pub struct View<'a> {
     pub subtitle_font: Option<&'a str>,
     pub font_catalog: &'a Catalog,
     pub font_query: &'a str,
-    pub photo_zoom: PhotoZoom,
+    pub photo_zoom: Option<PhotoZoom>,
     pub slideshow_playing: bool,
     pub slideshow_settings: slideshow::Settings,
     pub slideshow_music: Option<&'a str>,
@@ -1281,24 +1292,26 @@ fn photo_editor(f: &mut Frame, v: View<'_>, editor: &Editor) {
         ("FlipHorizontal2", Edit::FlipHorizontal),
         ("FlipVertical2", Edit::FlipVertical),
         ("Copy", Edit::Copy),
-        ("X", Edit::Close),
         ("Undo2", Edit::Undo),
     ];
-    let controls: &[_] = if video {
-        &[("X", Edit::Close)]
+    let controls: &[_] = if video { &[] } else { &photo_controls };
+    let save_width = if v.w >= 200 { 86 } else { 34 };
+    let paired_width = save_width + 6 + 70;
+    let tools_top = if !video && v.w < paired_width + 51 {
+        43
     } else {
-        &photo_controls
+        8
     };
-    let save_width = if v.w >= 360 { 86 } else { 34 };
-    let columns = ((v.w - 16 - save_width - 4) / 35).clamp(1, controls.len() as i32);
-    let tools_end = 8 + (controls.len() as i32 + columns - 1) / columns * 35;
+    let reserved = if tools_top == 8 { paired_width + 6 } else { 0 };
+    let columns = ((v.w - 16 - reserved) / 35).clamp(1, controls.len().max(1) as i32);
+    let tools_end = (tools_top + (controls.len() as i32 + columns - 1) / columns * 35).max(43);
     let pencil = editor.tool == Some(Tool::Pencil);
     let split = v.w < 312;
     let color_cols = ((v.w - 16) / 26).clamp(1, 6);
     let color_rows = (6 + color_cols - 1) / color_cols;
     let width_cols = ((v.w - 16) / 35).clamp(1, 4);
     let width_rows = (4 + width_cols - 1) / width_cols;
-    let header = tools_end
+    let header = (tools_end
         + if pencil {
             if split {
                 color_rows * 28 + width_rows * 28
@@ -1307,7 +1320,12 @@ fn photo_editor(f: &mut Frame, v: View<'_>, editor: &Editor) {
             }
         } else {
             0
-        };
+        })
+    .max(if editor.confirm_close && v.w < 198 {
+        77
+    } else {
+        43
+    });
     let footer = (v.h - 43).max(0);
     let (iw, ih) = editor.size();
     let mut image = Rect::new(0, 0, 0, 0);
@@ -1316,8 +1334,13 @@ fn photo_editor(f: &mut Frame, v: View<'_>, editor: &Editor) {
         let scale = (f64::from(room.0) / f64::from(iw)).min(f64::from(room.1) / f64::from(ih));
         let iw = (f64::from(iw) * scale).round().max(1.0) as i32;
         let ih = (f64::from(ih) * scale).round().max(1.0) as i32;
-        image = Rect::new((v.w - iw) / 2, header + 6 + (room.1 - ih) / 2, iw, ih);
-        f.edit_bounds = Some(f.layout.physical_rect(image));
+        let base = ((v.w - iw) / 2, header + 6 + (room.1 - ih) / 2, iw, ih);
+        let canvas = (10, header + 6, room.0, room.1);
+        let view = editor.viewport(base, canvas);
+        let (x, y, w, h) = view.visible;
+        image = Rect::new(x, y, w, h);
+        f.edit_bounds =
+            Some(view.map(|(x, y, w, h)| f.layout.physical_rect(Rect::new(x, y, w, h))));
     }
     for rect in [
         Rect::new(0, 0, v.w, image.y),
@@ -1329,11 +1352,38 @@ fn photo_editor(f: &mut Frame, v: View<'_>, editor: &Editor) {
     }
     f.rect(Rect::new(0, 0, v.w, header), 0, BAR, 0);
     f.rect(Rect::new(0, footer, v.w, 43), 0, BAR, 0);
+    if editor.confirm_close {
+        let stacked = v.w < 198;
+        let button_x = (v.w - if stacked { 114 } else { 182 }).max(8);
+        if button_x >= 175 {
+            f.text(12, 17, 12, 7, TEXT, true, "Discard unsaved edits?");
+        }
+        f.button(
+            Rect::new(button_x, 8, 106, 30),
+            "Keep editing",
+            v,
+            (true, true),
+            Action::PhotoEdit(Edit::KeepEditing),
+        );
+        f.button(
+            Rect::new(v.w - 8 - 70, if stacked { 42 } else { 8 }, 70, 30),
+            "Discard",
+            v,
+            (false, true),
+            Action::PhotoEdit(Edit::Close),
+        );
+        return;
+    }
     for (i, (icon, edit)) in controls.iter().copied().enumerate() {
         let i = i as i32;
         let active = matches!(edit, Edit::Tool(tool) if Some(tool) == editor.tool);
         f.icon_button(
-            Rect::new(8 + (i % columns) * 35, 8 + (i / columns) * 35, 32, 30),
+            Rect::new(
+                8 + (i % columns) * 35,
+                tools_top + (i / columns) * 35,
+                32,
+                30,
+            ),
             icon,
             v,
             active,
@@ -1347,6 +1397,13 @@ fn photo_editor(f: &mut Frame, v: View<'_>, editor: &Editor) {
         f.text(48, 16, 12, 7, TEXT, true, "Crop video without re-encoding");
     }
     let save = Rect::new(v.w - 8 - save_width, 8, save_width, 30);
+    f.button(
+        Rect::new(save.x - 6 - 70, save.y, 70, save.h),
+        "Discard",
+        v,
+        (false, enabled),
+        Action::PhotoEdit(Edit::Close),
+    );
     if save_width > 34 {
         f.labeled_button(
             save,
@@ -1398,23 +1455,7 @@ fn photo_editor(f: &mut Frame, v: View<'_>, editor: &Editor) {
             );
         }
     }
-    if editor.confirm_close {
-        let half = (v.w - 22) / 2;
-        f.button(
-            Rect::new(8, footer + 6, half, 30),
-            "Keep editing",
-            v,
-            (true, true),
-            Action::PhotoEdit(Edit::KeepEditing),
-        );
-        f.button(
-            Rect::new(14 + half, footer + 6, half, 30),
-            "Discard edits",
-            v,
-            (false, true),
-            Action::PhotoEdit(Edit::Close),
-        );
-    } else {
+    {
         let crop = editor.crop_bounds();
         let mut space = v.w - 20;
         if crop.is_some() && !video {
@@ -1433,16 +1474,11 @@ fn photo_editor(f: &mut Frame, v: View<'_>, editor: &Editor) {
                 if video {
                     "Checking headers and copying video streams…"
                 } else {
-                    "Saving PNG…"
+                    "Saving photo…"
                 }
                 .into()
             } else if v.picking_file {
-                if video {
-                    "Choose where to save the video copy…"
-                } else {
-                    "Choose where to save the PNG…"
-                }
-                .into()
+                "Choose where to save the video copy…".into()
             } else if !v.toast.is_empty() {
                 v.toast.to_owned()
             } else if let Some((x, y, w, h)) = crop {
@@ -2531,7 +2567,7 @@ fn photo_zoom(f: &mut Frame, v: View<'_>, x: i32, y: i32) {
         (73, 46, "100%", PhotoZoom::Actual),
     ] {
         let part = Rect::new(x + offset, y + 1, width, 30);
-        let active = v.photo_zoom == zoom;
+        let active = v.photo_zoom == Some(zoom);
         if active || part.contains(v.mouse) {
             f.rect(part, 4, if active { "3D2A1E" } else { "31251D" }, 0);
         }
@@ -3863,7 +3899,7 @@ mod tests {
             subtitle_font: None,
             font_catalog: &Catalog::Unloaded,
             font_query: "",
-            photo_zoom: PhotoZoom::Fit,
+            photo_zoom: Some(PhotoZoom::Fit),
             slideshow_playing: false,
             slideshow_settings: slideshow::Settings::default(),
             slideshow_music: None,
@@ -4197,7 +4233,7 @@ mod tests {
         for width in [280, 1000] {
             view.w = width;
             let frame = draw(view);
-            let (x, y, w, h) = frame.edit_bounds.unwrap();
+            let (x, y, w, h) = frame.edit_bounds.unwrap().image;
             assert!(x >= 0 && y > 0 && x + w <= width && y + h < view.h);
             let controls = frame.focus_targets(true);
             for edit in [
