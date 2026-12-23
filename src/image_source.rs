@@ -16,6 +16,8 @@ mod mac_fonts;
 pub fn prepare_local(path: &Path) -> Result<Option<NamedTempFile>, String> {
     if is_local_svg(path) {
         svg_preview(path).map(Some)
+    } else if crate::hdr_photo::maybe_jpeg(path) {
+        crate::hdr_photo::jpeg(path)
     } else if let Some(preview) = animated_webp(path)? {
         Ok(Some(preview))
     } else {

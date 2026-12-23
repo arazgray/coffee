@@ -14,6 +14,10 @@ on:
       apple_silicon_run:
         description: Optional macOS 26 retry run ID for the same commit
         type: string
+      include_benchmark:
+        description: Attach the performance report for this release
+        type: boolean
+        default: false
 
 permissions:
   actions: read
@@ -30,6 +34,7 @@ jobs:
       TAG: ${{ inputs.tag }}
       PACKAGE_RUN: ${{ inputs.package_run }}
       ARM_RUN: ${{ inputs.apple_silicon_run || inputs.package_run }}
+      INCLUDE_BENCHMARK: ${{ inputs.include_benchmark }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -109,12 +114,16 @@ jobs:
                   assert unpack_from("<II", exe) == (0xFEEDFACF, cpu)
                   assert package.read(base + "Resources/" + plist["CFBundleIconFile"] + ".icns").startswith(b"icns")
           PY
-          sed -E "s|\((performance-[a-zA-Z0-9.-]+\.json)\)|\(https://github.com/$GITHUB_REPOSITORY/blob/$TAG/docs/\1\)|g" \
-              docs/performance.md > "release/Coffee-${TAG#v}-performance.md"
+          count=11
+          if [[ "$INCLUDE_BENCHMARK" == true ]]; then
+              sed -E "s|\((performance-[a-zA-Z0-9.-]+\.json)\)|\(https://github.com/$GITHUB_REPOSITORY/blob/$TAG/docs/\1\)|g" \
+                  docs/performance.md > "release/Coffee-${TAG#v}-performance.md"
+              count=12
+          fi
           cd release
           LC_ALL=C sha256sum -- * > "$RUNNER_TEMP/coffee-checksums"
           cp "$RUNNER_TEMP/coffee-checksums" SHA256SUMS.txt
-          test "$(wc -l < SHA256SUMS.txt)" -eq 12
+          test "$(wc -l < SHA256SUMS.txt)" -eq "$count"
           sha256sum -c SHA256SUMS.txt
       - name: Upload to the draft
         run: gh release upload "$TAG" release/*

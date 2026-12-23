@@ -14,6 +14,8 @@ install -Dm644 assets/coffee.desktop "$package_root/usr/share/applications/coffe
 install -Dm644 assets/icon.png "$package_root/usr/share/icons/hicolor/512x512/apps/coffee-media-player.png"
 install -Dm644 LICENSE "$package_root/usr/share/doc/coffee/copyright"
 install -Dm644 assets/LUCIDE-LICENSE "$package_root/usr/share/doc/coffee/LUCIDE-LICENSE"
+install -Dm644 packaging/PHOTO-CODEC-NOTICES.txt "$package_root/usr/share/doc/coffee/PHOTO-CODEC-NOTICES.txt"
+install -Dm644 packaging/Apache-2.0.txt "$package_root/usr/share/doc/coffee/Apache-2.0.txt"
 deb_arch="$(dpkg --print-architecture)"
 cat > "$package_root/DEBIAN/control" <<EOF
 Package: coffee-media-player
@@ -22,7 +24,7 @@ Section: video
 Priority: optional
 Architecture: $deb_arch
 Depends: libc6 (>= 2.39), libmpv2 (>= 0.41), xdg-utils
-Recommends: xdg-desktop-portal | kdialog, libheif1, libheif-plugin-libde265, fontconfig, pkexec
+Recommends: xdg-desktop-portal | kdialog, libheif1, libheif-plugin-libde265, libraw25 | libraw23t64 | libraw24, fontconfig, pkexec
 Maintainer: Araz Gray
 Homepage: https://github.com/arazgray/coffee
 Description: Coffee native media player

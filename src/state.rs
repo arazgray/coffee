@@ -174,6 +174,7 @@ impl RenderMode {
     }
 }
 
+pub const RAW_EXTENSIONS: &str = "arw dng cr2 cr3 nef raf";
 pub const PHOTO_EXTENSIONS: &str = "jpg jpeg jfif jpe png apng webp gif avif bmp tif tiff tff psd svg jxl heic heif heics heifs qoi ico jp2 j2k j2c tga dds hdr exr pbm pgm ppm pam";
 
 pub fn image_path(path: &str) -> bool {
@@ -189,6 +190,7 @@ pub fn image_path(path: &str) -> bool {
             PHOTO_EXTENSIONS
                 .split_whitespace()
                 .any(|ext| ext.eq_ignore_ascii_case(s))
+                || (url.is_none() && crate::raw_source::extension(s))
         })
 }
 
@@ -445,10 +447,19 @@ impl Media {
             _ => hwdec,
         };
         let infos = match kind {
-            Kind::Image => vec![
-                ("Format".into(), label(format)),
-                ("Resolution".into(), resolution),
-            ],
+            Kind::Image => {
+                let mut infos = vec![
+                    ("Format".into(), label(format)),
+                    ("Resolution".into(), resolution),
+                ];
+                if let Some(mode) = mpv.raw_mode() {
+                    infos.push(("RAW rendering".into(), mode.into()));
+                }
+                if source_range.starts_with("HDR") {
+                    infos.push(("Source range".into(), source_range.clone()));
+                }
+                infos
+            }
             Kind::Music => vec![
                 ("Format".into(), label(format)),
                 (

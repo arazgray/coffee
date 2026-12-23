@@ -34,7 +34,7 @@ jobs:
           python3 tests/photo_formats.py target/photo-formats
           docker run --rm -v "$PWD:/coffee:ro" ubuntu:26.04 sh -ec '
             apt-get -qq update
-            DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends /coffee/dist/*.deb libheif-plugin-libde265
+             DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends /coffee/dist/*.deb libheif-plugin-libde265 libraw23t64 python3 ca-certificates
             coffee --smoke-test --preload /coffee/tests/fixtures/animated.webp
             output=$(coffee --smoke-test --preload /coffee/tests/fixtures/grid.heic)
             printf "%s\n" "$output" | grep -F "128 × 96"
@@ -42,8 +42,10 @@ jobs:
               output=$(coffee --smoke-test --preload "$file")
               printf "%s\n" "$output" | grep -F "64 × 48"
             done
-            svg=$(coffee --smoke-test /coffee/target/photo-formats/preview.svg)
-            printf "%s\n" "$svg" | grep -F "Format: png_pipe"
+             svg=$(coffee --smoke-test /coffee/target/photo-formats/preview.svg)
+             printf "%s\n" "$svg" | grep -F "Format: png_pipe"
+             # Ubuntu 26.04 supplies FFmpeg 8.0, which predates ProRes RAW.
+             python3 /coffee/tests/package-formats.py coffee
           '
       - uses: actions/upload-artifact@v6
         with:
@@ -65,14 +67,14 @@ jobs:
           update: true
           install: >-
             python binutils mingw-w64-ucrt-x86_64-mpv
-            mingw-w64-ucrt-x86_64-libheif mingw-w64-ucrt-x86_64-ffmpeg
+             mingw-w64-ucrt-x86_64-libheif mingw-w64-ucrt-x86_64-ffmpeg mingw-w64-ucrt-x86_64-libraw
       - name: Stage Coffee and its runtime
         shell: msys2 {0}
         run: |
           mkdir -p staging dist
           version="$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)"
           cp target/release/coffee.exe staging/Coffee.exe
-          cp README.md LICENSE assets/LUCIDE-LICENSE staging/
+          cp README.md LICENSE assets/LUCIDE-LICENSE packaging/PHOTO-CODEC-NOTICES.txt packaging/Apache-2.0.txt staging/
           /usr/bin/python3 packaging/windows-runtime.py "$MINGW_PREFIX" staging "dist/coffee-${version}-windows-x86_64-runtime-sources.zip"
       - shell: pwsh
         run: |
@@ -106,11 +108,13 @@ jobs:
             if ($Fixture -eq 'grid.heic' -and -not (Select-String -Quiet -Path smoke.log -Pattern '128 × 96')) { exit 1 }
           }
           python tests/photo_formats.py target/photo-formats
-          foreach ($File in Get-ChildItem target/photo-formats/preview.*) {
+           foreach ($File in Get-ChildItem target/photo-formats/preview.*) {
             $Result = Start-Process installed/Coffee.exe -ArgumentList '--smoke-test', '--preload', "target/photo-formats/$($File.Name)" -Wait -PassThru -RedirectStandardOutput smoke.log
             Get-Content smoke.log
             if ($Result.ExitCode -ne 0 -or -not (Select-String -Quiet -Path smoke.log -Pattern '64 × 48')) { exit 1 }
-          }
+           }
+           python tests/package-formats.py "$SetupDir\Coffee.exe" --prores-raw
+           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v6
         with:
           name: windows-x86_64
@@ -134,7 +138,7 @@ jobs:
       - run: cargo test --locked
       - run: cargo build --locked --release
       - if: ${{ matrix.arch == 'arm64' }}
-        run: brew install mpv libheif
+        run: brew install mpv libheif libraw
       - if: ${{ matrix.arch == 'x86_64' }}
         name: Install verified Intel Homebrew bottles
         env:
@@ -148,7 +152,7 @@ jobs:
           git -C "$core" init
           git -C "$core" fetch --depth=1 https://github.com/Homebrew/homebrew-core.git ecddef0bc668f1c358077ab7b07528ee046356fb
           git -C "$core" checkout --detach FETCH_HEAD
-          brew install --force-bottle mpv libheif
+          brew install --force-bottle mpv libheif libraw
       - run: sh packaging/macos.sh
       - name: Decode media with Coffee.app
         run: |
@@ -166,6 +170,7 @@ jobs:
             output=$(installed/Coffee.app/Contents/MacOS/Coffee --smoke-test --preload "$file")
             printf '%s\n' "$output" | grep -F '64 × 48'
           done
+          python3 tests/package-formats.py installed/Coffee.app/Contents/MacOS/Coffee --prores-raw
       - name: Verify macOS keyboard shortcuts
         run: |
           mpv="$(brew --prefix mpv)"

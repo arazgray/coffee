@@ -5,6 +5,7 @@ mod crop;
 mod engine;
 mod fonts;
 mod gpu;
+mod hdr_photo;
 mod heif_source;
 mod history;
 mod image_source;
@@ -17,6 +18,7 @@ mod photos;
 mod platform;
 mod preload;
 mod prepare;
+mod raw_source;
 mod scale;
 mod seek_preview;
 mod slideshow;
@@ -3723,8 +3725,12 @@ impl App {
 fn smoke(path: &str, cached: bool) -> Result<(), String> {
     let mpv = Engine::create(None, true, None, "auto-safe", None)?;
     let path = library::normalize(path).ok_or("Not a playable path")?;
+    let raw = crate::raw_source::local(Path::new(&path));
     if cached {
         let source = Path::new(&path);
+        if raw {
+            return Err("Camera RAW is developed on demand; omit --preload.".into());
+        }
         if !source.is_file() {
             return Err("--preload needs a local file".into());
         }
@@ -3740,15 +3746,23 @@ fn smoke(path: &str, cached: bool) -> Result<(), String> {
     mpv.command(&["loadfile", &path])?;
     let start = Instant::now();
     let mut loaded = false;
-    while start.elapsed() < Duration::from_secs(7) {
+    let mut output_ready = false;
+    let seconds = if raw { 30 } else { 7 };
+    while start.elapsed() < Duration::from_secs(seconds) {
         match mpv.event(0.2) {
             Some(Event::Loaded) => loaded = true,
+            Some(Event::FrameReady) => output_ready = true,
             Some(Event::End {
                 error: Some(error), ..
             }) => return Err(error),
             _ => {}
         }
-        if loaded && (mpv.get("video-params").is_object() || mpv.get("audio-params").is_object()) {
+        // FILE_LOADED can precede the decoded frame and report only the
+        // demuxer's dimensions, without the frame's PNG cICP or HDR metadata.
+        if loaded
+            && output_ready
+            && (mpv.get("video-out-params").is_object() || mpv.get("audio-params").is_object())
+        {
             if cached
                 && !mpv
                     .get("stream-open-filename")

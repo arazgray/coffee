@@ -4,7 +4,8 @@
 </p>
 
 <p align="center">
-  <strong>Coffee is a native Rust player for video, music, and photos, using libmpv and FFmpeg.</strong><br>
+  <strong>Everything you love to play, in one place | Stupidly fast, highly optimized, and built for Linux, macOS, and Windows.</strong><br>
+  A native media player for video, music, and photos, built with Rust, libmpv, and FFmpeg.
 </p>
 
 <p align="center">
@@ -20,15 +21,15 @@
 
 ## Download
 
-**Coffee 1.20** · [Latest release](https://github.com/arazgray/coffee/releases/latest) · [SHA-256 checksums](https://github.com/arazgray/coffee/releases/download/v1.20/SHA256SUMS.txt)
+**Coffee 1.21** · [Latest release](https://github.com/arazgray/coffee/releases/latest) · [SHA-256 checksums](https://github.com/arazgray/coffee/releases/download/v1.21/SHA256SUMS.txt)
 
 | OS | Architecture |
 | --- | --- |
-| Linux — Ubuntu, Kubuntu, Debian (`.deb`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.20/coffee-1.20.0-amd64.deb) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.20/coffee-1.20.0-arm64.deb) |
-| Linux — Fedora (`.rpm`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.20/coffee-media-player-1.20.0-1.x86_64.rpm) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.20/coffee-media-player-1.20.0-1.aarch64.rpm) |
-| Linux — Arch and other distributions (`.tar.gz`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.20/coffee-1.20.0-linux-x86_64.tar.gz) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.20/coffee-1.20.0-linux-aarch64.tar.gz) |
-| macOS (`.zip`) | [Apple Silicon (ARM64)](https://github.com/arazgray/coffee/releases/download/v1.20/coffee-1.20.0-macos-arm64.zip) · [Intel (x86-64)](https://github.com/arazgray/coffee/releases/download/v1.20/coffee-1.20.0-macos-x86_64.zip) |
-| Windows x64 | [Setup (.exe)](https://github.com/arazgray/coffee/releases/download/v1.20/coffee-1.20.0-windows-x86_64-setup.exe) · [Portable (.zip)](https://github.com/arazgray/coffee/releases/download/v1.20/coffee-1.20.0-windows-x86_64.zip) · [Runtime sources](https://github.com/arazgray/coffee/releases/download/v1.20/coffee-1.20.0-windows-x86_64-runtime-sources.zip) |
+| Linux — Ubuntu, Kubuntu, Debian (`.deb`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.21/coffee-1.21.0-amd64.deb) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.21/coffee-1.21.0-arm64.deb) |
+| Linux — Fedora (`.rpm`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.21/coffee-media-player-1.21.0-1.x86_64.rpm) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.21/coffee-media-player-1.21.0-1.aarch64.rpm) |
+| Linux — Arch and other distributions (`.tar.gz`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.21/coffee-1.21.0-linux-x86_64.tar.gz) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.21/coffee-1.21.0-linux-aarch64.tar.gz) |
+| macOS (`.zip`) | [Apple Silicon (ARM64)](https://github.com/arazgray/coffee/releases/download/v1.21/coffee-1.21.0-macos-arm64.zip) · [Intel (x86-64)](https://github.com/arazgray/coffee/releases/download/v1.21/coffee-1.21.0-macos-x86_64.zip) |
+| Windows x64 | [Setup (.exe)](https://github.com/arazgray/coffee/releases/download/v1.21/coffee-1.21.0-windows-x86_64-setup.exe) · [Portable (.zip)](https://github.com/arazgray/coffee/releases/download/v1.21/coffee-1.21.0-windows-x86_64.zip) · [Runtime sources](https://github.com/arazgray/coffee/releases/download/v1.21/coffee-1.21.0-windows-x86_64-runtime-sources.zip) |
 
 ## Install
 
@@ -36,8 +37,8 @@ Coffee requires **libmpv 0.41 or newer**.
 
 - **Ubuntu, Kubuntu, and Debian-based systems:** use the `.deb` on a release that provides libmpv 0.41 or newer. Older stock repositories may not supply a new enough version.
 - **Fedora:** use the `.rpm` on Fedora 44 or newer. **Arch and other Linux distributions:** use the Linux `.tar.gz` with your distribution’s libmpv and `xdg-utils`. For file dialogs, install your desktop’s `xdg-desktop-portal` backend or KDialog. Coffee prefers KDialog on KDE. The archive contains `bin/` and `share/` directories that can be installed under a user or system prefix.
-- **Windows x64:** the Windows packaging workflow now produces a per-user setup `.exe` and a portable ZIP, both with libmpv, libheif, and FFmpeg included. Neither needs MSYS2 on the user’s machine. Older published ZIPs that contain only `Coffee.exe` still need [MSYS2](https://www.msys2.org/) with `mingw-w64-ucrt-x86_64-mpv` and `mingw-w64-ucrt-x86_64-libheif`.
-- **macOS (Apple Silicon and Intel):** run `brew install --cask arazgray/tap/coffee` to install Coffee and its dependencies from the [project’s Homebrew tap](https://github.com/arazgray/homebrew-tap). For a manual install, run `brew install mpv libheif ffmpeg` and extract the zip for your CPU. The app is not notarized, so macOS may block it on first launch.
+- **Windows x64:** the per-user setup `.exe` and portable ZIP include libmpv, LibRaw, libheif, and FFmpeg. Neither needs MSYS2.
+- **macOS (Apple Silicon and Intel):** run `brew install --cask arazgray/tap/coffee` to install Coffee and its dependencies from the [project’s Homebrew tap](https://github.com/arazgray/homebrew-tap). For a manual install, run `brew install mpv libheif libraw ffmpeg` and extract the zip for your CPU. The app is not notarized, so macOS may block it on first launch.
 
 To build from source, install Rust and run `cargo test --locked` and `cargo build --release --locked`. On Linux, `sh install.sh` installs the result for the current user. `coffee --smoke-test path/to/media` checks opening and decoding a file without creating a player window. `COFFEE_LIBMPV` can point to a different libmpv installation.
 
@@ -96,8 +97,11 @@ Coffee uses the demuxers and decoders in its installed libmpv/FFmpeg build. The 
 | MPEG transport streams / AVCHD | `.ts`, `.m2t`, `.m2ts`, `.mts` |
 | Windows Media / ASF and Flash Video | `.wmv`, `.asf`, `.flv`, `.f4v` |
 | Broadcast and legacy formats | `.mxf`, `.dv`, `.rm`, `.rmvb`, `.nut` |
+| Elementary streams and test formats | `.h264`, `.h265`, `.hevc`, `.h266`, `.vvc`, `.ivf`, `.y4m` |
 
-**Video codecs:** H.264/AVC, H.265/HEVC, AV1, VP9, VP8, VP6, MPEG-1 Video, MPEG-2 Video, MPEG-4 Part 2 (including DivX/Xvid), H.261, H.263, Theora, VC-1, WMV7/8/9, Sorenson, RealVideo, Motion JPEG, DV, Apple ProRes, DNxHD/DNxHR, FFV1, CineForm, HuffYUV, UT Video, Hap, and raw/uncompressed video. Newer or optional decoders such as H.266/VVC depend on the bundled FFmpeg version and build options.
+**Video codecs:** H.264/AVC, H.265/HEVC, AV1, VP9, VP8, VP6, MPEG-1 Video, MPEG-2 Video, MPEG-4 Part 2 (including DivX/Xvid), H.261, H.263, Theora, VC-1, WMV7/8/9, Sorenson, RealVideo, Motion JPEG, DV, Apple ProRes, DNxHD/DNxHR, FFV1, CineForm, HuffYUV, UT Video, Hap, and raw/uncompressed video.
+
+Coffee’s package tests decode **H.266/VVC** and, where libmpv uses FFmpeg 8.1 or newer, **Apple ProRes RAW**. Ubuntu 26.04’s stock FFmpeg supports VVC but not ProRes RAW. Raw elementary streams may not carry reliable timestamps. **Blackmagic RAW** (`.braw`) is not supported by the stock runtime; use Blackmagic RAW Player or export a proxy from DaVinci Resolve.
 
 **Streams:** HLS (`.m3u8`), MPEG-DASH (`.mpd`), and direct HTTP(S) media; RTSP/RTSPS camera URLs; and raw `rtp://` or `udp://` unicast and multicast. Examples: `rtsp://camera.local/live` and `udp://239.10.10.10:1234`. VLC-style `udp://@239.10.10.10:1234` also works. Use **Open Files** for a local `.sdp` session description when the RTP payload needs codec or channel details.
 
@@ -106,10 +110,13 @@ Coffee uses the demuxers and decoders in its installed libmpv/FFmpeg build. The 
 - **JPEG** `.jpg`, `.jpeg`, `.jfif`, `.jpe`; **PNG/APNG** `.png`, `.apng`; **GIF** `.gif`; **WebP** `.webp` (lossy, lossless, transparency, and animation).
 - **AVIF** `.avif`; **HEIC/HEIF** `.heic`, `.heif`, `.heics`, `.heifs`; **JPEG XL** `.jxl`; **JPEG 2000** `.jp2`, `.j2k`, `.j2c`; **QOI** `.qoi`.
 - **TIFF** `.tif`, `.tiff` (also `.tff` if it contains TIFF data); **Photoshop** `.psd` (saved composite); **SVG** `.svg` (local static preview); **BMP** `.bmp`; **ICO** `.ico`; **Targa** `.tga`; **DDS** `.dds`; **Radiance HDR** `.hdr`; **OpenEXR** `.exr`; **Netpbm** `.pbm`, `.pgm`, `.ppm`, `.pam`.
+- **Camera RAW** `.arw`, `.dng` (including iPhone ProRAW), `.cr2`, `.cr3`, `.nef`, and `.raf`. Coffee develops the full sensor image locally with LibRaw 0.21 or newer. If full decoding fails and the file has a usable embedded preview, Coffee shows it and labels it in **Info**. Camera and compression support depends on LibRaw. On Linux, install your distribution’s `libraw` runtime if it is missing.
 
 Coffee renders local SVGs without an external decoder. Animations, scripts, and externally linked assets are not loaded.
 
 Full-resolution tiled HEIC/HEIF (common on iPhones) uses libheif with an HEVC decoder. The Debian package recommends `libheif-plugin-libde265`; Fedora users may need `libheif-freeworld` from RPM Fusion. Local animated WebP works on older FFmpeg builds too. Experimental WebP v2 is not supported.
+
+Coffee reconstructs HDR highlights from local **Ultra HDR JPEGs** and **ISO 21496-1 `tmap` HEIC/HEIF** stills with a supported SDR base. It sends a PQ image to mpv for HDR output or SDR tone mapping. Other gain-map variants, including older Apple proprietary gain maps, may display the SDR base. The photo editor and clipboard do not preserve RAW data or HDR gain maps.
 
 ### Music
 

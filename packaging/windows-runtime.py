@@ -29,7 +29,10 @@ def imports(path):
     return re.findall(r"DLL Name:\s*(\S+)", details, re.IGNORECASE)
 
 
-pending = [stage / "Coffee.exe", *(binary / name for name in
+raw = list(binary.glob("libraw_r-*.dll"))
+if len(raw) != 1:
+    raise ValueError(f"Expected one UCRT64 LibRaw runtime, found {raw}")
+pending = [stage / "Coffee.exe", *raw, *(binary / name for name in
            ("libmpv-2.dll", "libheif.dll", "ffmpeg.exe", "ffprobe.exe"))]
 seen, packages = set(), set()
 while pending:

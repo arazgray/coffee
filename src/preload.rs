@@ -31,6 +31,10 @@ impl Asset {
         minimum: u64,
         mut keep_reading: impl FnMut() -> bool,
     ) -> Option<Self> {
+        if crate::raw_source::local(path) {
+            // Develop on demand; don't demosaic a whole RAW album speculatively.
+            return None;
+        }
         let stamp = stamp(&path.metadata().ok()?)?;
         if !(minimum..=limit as u64).contains(&stamp.0) {
             return None;

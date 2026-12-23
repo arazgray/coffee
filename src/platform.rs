@@ -4,7 +4,7 @@ use std::{
     process::Command,
 };
 
-const VIDEO_EXTENSIONS: &str = "mp4 m4v mkv webm mov qt avi mpeg mpg m1v m2v m2t m2ts mts ts ogv wmv asf flv f4v vob 3gp 3g2 mxf dv rm rmvb nut sdp";
+const VIDEO_EXTENSIONS: &str = "mp4 m4v mkv webm mov qt avi mpeg mpg m1v m2v m2t m2ts mts ts ogv wmv asf flv f4v vob 3gp 3g2 mxf dv rm rmvb nut sdp h264 h265 hevc h266 vvc ivf y4m";
 const AUDIO_EXTENSIONS: &str = "mp3 mp2 flac wav wave m4a m4b opus aac ogg oga wma aiff aif aifc alac ac3 eac3 dts ape mka adts wv tta caf au amr mid midi";
 
 fn media_extensions() -> impl Iterator<Item = &'static str> {
@@ -12,9 +12,26 @@ fn media_extensions() -> impl Iterator<Item = &'static str> {
         VIDEO_EXTENSIONS,
         AUDIO_EXTENSIONS,
         crate::state::PHOTO_EXTENSIONS,
+        crate::state::RAW_EXTENSIONS,
     ]
     .into_iter()
     .flat_map(str::split_whitespace)
+}
+
+#[cfg(test)]
+#[test]
+fn media_filter_includes_camera_raw_and_elementary_video() {
+    let (_, extensions) = picker_filter(crate::Picker::Files);
+    for extension in [
+        "arw", "dng", "cr2", "cr3", "nef", "raf", "h264", "h266", "vvc", "ivf", "y4m", "asf",
+    ] {
+        assert!(extensions.contains(&extension), "{extension}");
+    }
+    assert!(crate::state::image_path("/local/Portrait.DNG"));
+    assert!(!crate::state::image_path(
+        "https://example.test/Portrait.DNG"
+    ));
+    assert!(!crate::state::image_path("/local/video.vvc"));
 }
 
 fn picker_filter(picker: crate::Picker) -> (&'static str, Vec<&'static str>) {
@@ -264,6 +281,22 @@ pub fn libheif_paths() -> Vec<OsString> {
     ];
     #[cfg(windows)]
     return windows_provider_paths("libheif.dll");
+}
+
+pub fn libraw_paths() -> Vec<OsString> {
+    #[cfg(target_os = "linux")]
+    return ["libraw_r.so.25", "libraw_r.so.23", "libraw_r.so.24"]
+        .map(OsString::from)
+        .to_vec();
+    #[cfg(target_os = "macos")]
+    return ["/opt/homebrew", "/usr/local"]
+        .map(|prefix| format!("{prefix}/opt/libraw/lib/libraw_r.dylib").into())
+        .to_vec();
+    #[cfg(windows)]
+    return ["libraw_r-25.dll", "libraw_r-24.dll", "libraw_r-23.dll"]
+        .into_iter()
+        .flat_map(windows_provider_paths)
+        .collect();
 }
 
 #[cfg(windows)]

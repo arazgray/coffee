@@ -9,6 +9,7 @@ use std::{
     ptr, slice,
 };
 use tempfile::NamedTempFile;
+mod gain_map;
 
 type Handle = *mut c_void;
 type Free = unsafe extern "C" fn(Handle);
@@ -84,6 +85,135 @@ impl Drop for LibrarySession {
     fn drop(&mut self) {
         unsafe { (self.0)() }
     }
+}
+
+fn render_gain_map(
+    lib: &libloading::Library,
+    context: &Resource,
+    item: gain_map::GainItem,
+) -> Result<NamedTempFile, String> {
+    use crate::hdr_photo::{gamut_from_cicp, profile_for, within_limit};
+    use moxcms::ColorProfile;
+    use ultrahdr_core::{ColorGamut, GainMap};
+
+    macro_rules! ffi {
+        ($name:literal, $signature:ty) => {
+            *unsafe { lib.get::<$signature>(concat!("heif_", $name, "\0").as_bytes()) }
+                .map_err(|err| format!("HEIF gain map: {err}"))?
+        };
+    }
+    let get = ffi!(
+        "context_get_image_handle",
+        unsafe extern "C" fn(Handle, u32, *mut Handle) -> HeifError
+    );
+    let handle_free = ffi!("image_handle_release", Free);
+    let handle_width = ffi!("image_handle_get_width", Accessor);
+    let handle_height = ffi!("image_handle_get_height", Accessor);
+    let alpha = ffi!("image_handle_has_alpha_channel", Accessor);
+    let decode = ffi!(
+        "decode_image",
+        unsafe extern "C" fn(Handle, *mut Handle, c_int, c_int, Handle) -> HeifError
+    );
+    let image_free = ffi!("image_release", Free);
+    let width = ffi!("image_get_width", ChannelAccessor);
+    let height = ffi!("image_get_height", ChannelAccessor);
+    let plane = ffi!(
+        "image_get_plane_readonly",
+        unsafe extern "C" fn(Handle, c_int, *mut c_int) -> *const u8
+    );
+    let icc_size = ffi!(
+        "image_handle_get_raw_color_profile_size",
+        unsafe extern "C" fn(Handle) -> usize
+    );
+    let icc_copy = ffi!(
+        "image_handle_get_raw_color_profile",
+        unsafe extern "C" fn(Handle, *mut u8) -> HeifError
+    );
+    let nclx_get = ffi!("image_get_nclx_color_profile", GetResource);
+    let nclx_free = ffi!("nclx_color_profile_free", Free);
+    let read = |id, is_base| -> Result<_, String> {
+        let mut handle = ptr::null_mut();
+        unsafe { get(context.0, id, &mut handle).check()? };
+        let handle = Resource::new(handle, handle_free)?;
+        let sized = |w: c_int, h: c_int| within_limit(w.max(0) as u32, h.max(0) as u32);
+        if !sized(unsafe { handle_width(handle.0) }, unsafe {
+            handle_height(handle.0)
+        }) || (is_base && unsafe { alpha(handle.0) != 0 })
+        {
+            return Err("HEIF gain map: unsupported image size or layout.".into());
+        }
+        let mut image = ptr::null_mut();
+        unsafe { decode(handle.0, &mut image, 1, 10, ptr::null_mut()).check()? };
+        let image = Resource::new(image, image_free)?;
+        let (w, h) = unsafe { (width(image.0, 10), height(image.0, 10)) };
+        if !sized(w, h) {
+            return Err("HEIF gain map: invalid decoded dimensions.".into());
+        }
+        let row = w as usize * 3;
+        let mut stride = 0;
+        let pixels = unsafe { plane(image.0, 10, &mut stride) };
+        if pixels.is_null()
+            || stride < row as c_int
+            || (stride as usize)
+                .checked_mul(h as usize)
+                .is_none_or(|n| n > isize::MAX as usize)
+        {
+            return Err("HEIF gain map: invalid pixel plane.".into());
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(row * h as usize)
+            .map_err(|e| e.to_string())?;
+        for y in 0..h as usize {
+            data.extend_from_slice(unsafe {
+                slice::from_raw_parts(pixels.add(y * stride as usize), row)
+            });
+        }
+        if !is_base {
+            return Ok((w as u32, h as u32, data, None));
+        }
+        let size = unsafe { icc_size(handle.0) };
+        let profile = if (1..=4 * 1024 * 1024).contains(&size) {
+            let mut profile = vec![0; size];
+            unsafe { icc_copy(handle.0, profile.as_mut_ptr()).check()? };
+            ColorProfile::new_from_slice(&profile).map_err(|e| format!("HEIF gain map ICC: {e}"))?
+        } else {
+            let mut nclx = ptr::null_mut();
+            if unsafe { nclx_get(image.0, &mut nclx).code } == 0
+                && let Ok(nclx) = Resource::new(nclx, nclx_free)
+            {
+                let info = unsafe { &*nclx.0.cast::<NclxPrefix>() };
+                let gamut = gamut_from_cicp(info.primaries).unwrap_or_default();
+                if !matches!(info.transfer, 1 | 2 | 13 | 14 | 15) {
+                    return Err("HEIF gain map: unsupported base transfer curve.".into());
+                }
+                profile_for(gamut, info.transfer == 13 || info.transfer == 2)
+            } else {
+                profile_for(ColorGamut::Bt709, true)
+            }
+        };
+        Ok((w as u32, h as u32, data, Some(profile)))
+    };
+    let (width, height, rgb, profile) = read(item.base, true)?;
+    let (map_w, map_h, data, _) = read(item.map, false)?;
+    let ratio = (f64::from(width) * f64::from(map_h)) / (f64::from(height) * f64::from(map_w));
+    if !(0.8..=1.25).contains(&ratio) {
+        return Err("HEIF gain map: base and map geometries do not match.".into());
+    }
+    crate::hdr_photo::render(
+        (width, height),
+        rgb,
+        profile.ok_or("HEIF gain map has no SDR profile.")?,
+        item.alternate_primaries
+            .and_then(|code| gamut_from_cicp(i32::from(code))),
+        GainMap {
+            width: map_w,
+            height: map_h,
+            channels: 3,
+            data,
+        },
+        &item.metadata,
+        image::metadata::Orientation::NoTransforms,
+    )
 }
 
 pub fn tiled_heif(path: &Path) -> Result<Option<NamedTempFile>, String> {
@@ -167,6 +297,14 @@ pub fn tiled_heif(path: &Path) -> Result<Option<NamedTempFile>, String> {
     let _session = LibrarySession(deinit);
     let ctx = Resource::new(unsafe { alloc() }, context_free)?;
     unsafe { read(ctx.0, data.as_ptr(), data.len(), ptr::null_mut()).check()? };
+    if let Some(item) = gain_map::find(&data)
+        && crate::hdr_photo::supported(&item.metadata)
+    {
+        match render_gain_map(&lib, &ctx, item) {
+            Ok(file) => return Ok(Some(file)),
+            Err(error) => eprintln!("{error}"),
+        }
+    }
     let mut handle = ptr::null_mut();
     unsafe { get_primary(ctx.0, &mut handle).check()? };
     let handle = Resource::new(handle, handle_free)?;
@@ -232,6 +370,7 @@ pub fn tiled_heif(path: &Path) -> Result<Option<NamedTempFile>, String> {
             info.icc_profile = Some(Cow::Owned(profile));
         }
     }
+    let mut cicp = None;
     if info.icc_profile.is_none() {
         let mut nclx = ptr::null_mut();
         if unsafe { nclx_get(img.0, &mut nclx).code } == 0
@@ -242,12 +381,7 @@ pub fn tiled_heif(path: &Path) -> Result<Option<NamedTempFile>, String> {
                 u8::try_from(profile.primaries),
                 u8::try_from(profile.transfer),
             ) {
-                info.coding_independent_code_points = Some(png::CodingIndependentCodePoints {
-                    color_primaries: p,
-                    transfer_function: t,
-                    matrix_coefficients: 0,
-                    is_video_full_range_image: true,
-                });
+                cicp = Some([p, t, 0, 1]);
             }
         }
     }
@@ -260,6 +394,10 @@ pub fn tiled_heif(path: &Path) -> Result<Option<NamedTempFile>, String> {
         png::Encoder::with_info(BufWriter::new(output.as_file()), info).map_err(png_error)?;
     encoder.set_compression(png::Compression::Fast);
     let mut png = encoder.write_header().map_err(png_error)?;
+    if let Some(cicp) = cicp {
+        png.write_chunk(png::chunk::cICP, &cicp)
+            .map_err(png_error)?;
+    }
     let mut stream = png.stream_writer().map_err(png_error)?;
     let mut expanded = Vec::new();
     for y in 0..h as usize {

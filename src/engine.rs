@@ -284,6 +284,8 @@ pub struct Engine {
     prepared_source: RefCell<Option<tempfile::NamedTempFile>>,
     source_error: RefCell<Option<String>>,
     midi: RefCell<Option<PendingMidi>>,
+    raw: RefCell<Option<(u64, crate::raw_source::Job)>>,
+    raw_mode: Cell<Option<&'static str>>,
     cancelled_source: Cell<bool>,
     cache: Option<crate::preload::Cache>,
     stream_slot: Box<crate::preload::StreamSlot>,
@@ -428,6 +430,8 @@ impl Engine {
             handle,
             prepared_source: RefCell::new(None),
             source_error: RefCell::new(None),
+            raw: RefCell::new(None),
+            raw_mode: Cell::new(None),
             midi: RefCell::new(None),
             cancelled_source: Cell::new(false),
             cache: (!matches!(output, Output::Soundtrack))
@@ -623,6 +627,7 @@ impl Engine {
         };
         if interrupt {
             self.cancel_midi();
+            self.cancel_raw();
         }
         let strings = args
             .iter()
@@ -803,6 +808,7 @@ impl Engine {
 
     pub fn event(&self, seconds: f64) -> Option<Event> {
         self.poll_midi();
+        self.poll_raw();
         let ptr = unsafe { (self.api.wait_event)(self.handle, seconds) };
         let event = unsafe { ptr.as_ref()? };
         Some(match event.id {
@@ -932,6 +938,7 @@ impl Engine {
     fn prepare_source(&self, hook: u64) {
         self.prepared_source.replace(None);
         self.source_error.replace(None);
+        self.raw_mode.set(None);
         self.stream_slot.clear();
         let source = self.get("stream-open-filename");
         let Some(path) = source.as_str() else {
@@ -945,6 +952,21 @@ impl Engine {
                 }
                 Err(error) => {
                     self.fail_midi(error);
+                    self.continue_hook(hook);
+                }
+            }
+            return;
+        }
+        if crate::raw_source::local(Path::new(path)) {
+            if self.photo_zoom.get() != crate::state::PhotoZoom::Fit {
+                let _ = self.apply_photo_zoom();
+            }
+            match crate::raw_source::Job::start(path.into()) {
+                Ok(job) => {
+                    self.raw.replace(Some((hook, job)));
+                }
+                Err(error) => {
+                    self.fail_raw(error);
                     self.continue_hook(hook);
                 }
             }
@@ -964,6 +986,46 @@ impl Engine {
         }
         self.prepare_image_source(path);
         self.continue_hook(hook);
+    }
+
+    pub fn raw_mode(&self) -> Option<&'static str> {
+        self.raw_mode.get()
+    }
+
+    fn fail_raw(&self, error: String) {
+        let _ = self.set("stream-open-filename", "coffee-ram://unreadable-raw");
+        self.source_error.replace(Some(error));
+    }
+
+    fn cancel_raw(&self) {
+        if let Some((hook, job)) = self.raw.take() {
+            self.cancelled_source.set(true);
+            drop(job);
+            let _ = self.set("stream-open-filename", "coffee-ram://cancelled-raw");
+            self.continue_hook(hook);
+        }
+    }
+
+    fn poll_raw(&self) {
+        let result = self
+            .raw
+            .borrow()
+            .as_ref()
+            .and_then(|(_, job)| job.take_result());
+        if let Some(result) = result
+            && let Some((hook, _)) = self.raw.take()
+        {
+            let result = result.and_then(|out| {
+                self.set("stream-open-filename", &out.file.path().to_string_lossy())?;
+                self.prepared_source.replace(Some(out.file));
+                self.raw_mode.set(Some(out.mode));
+                Ok(())
+            });
+            if let Err(error) = result {
+                self.fail_raw(error);
+            }
+            self.continue_hook(hook);
+        }
     }
 
     fn prepare_image_source(&self, path: &str) {
@@ -1071,6 +1133,7 @@ unsafe fn copy_snapshot(node: &Node, max_pixels: usize) -> Option<Snapshot> {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.cancel_midi();
+        self.cancel_raw();
         unsafe { (self.api.destroy)(self.handle) };
     }
 }

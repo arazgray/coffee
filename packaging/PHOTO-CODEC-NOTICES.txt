@@ -1,0 +1,7 @@
+Coffee uses ultrahdr-rs and ultrahdr-core from https://github.com/imazen/ultrahdr,
+and moxcms by Radzivon Bartoshyk from https://github.com/awxkee/moxcms,
+under the Apache License, Version 2.0. See Apache-2.0.txt.
+
+LibRaw is loaded dynamically. Its upstream source and licenses are available
+at https://www.libraw.org/. The Coffee Windows release includes the matching
+MSYS2 runtime source archive and license files.
