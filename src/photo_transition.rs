@@ -43,7 +43,7 @@ impl PhotoTransition {
             }
             Some(mut animation) if animation.slide_in.is_some() => {
                 // The last slide bitmap already contains both frames.
-                animation.outgoing.bgra = animation.pixels;
+                animation.outgoing.pixels = animation.pixels;
                 animation.outgoing
             }
             Some(animation) => {
@@ -52,7 +52,7 @@ impl PhotoTransition {
                 if same_size(&shot, &animation.outgoing)
                     && let Some((alpha, _)) = animation.last_drawn
                 {
-                    for (dst, src) in shot.bgra.iter_mut().zip(animation.outgoing.bgra) {
+                    for (dst, src) in shot.pixels.iter_mut().zip(animation.outgoing.pixels) {
                         *dst = ((u16::from(*dst) * u16::from(255 - alpha)
                             + u16::from(src) * u16::from(alpha)
                             + 127)
@@ -63,7 +63,7 @@ impl PhotoTransition {
             }
             None => mpv.snapshot()?,
         };
-        show(mpv, &outgoing, &outgoing.bgra, display).then_some(Self {
+        show(mpv, &outgoing, &outgoing.pixels, display).then_some(Self {
             target,
             style,
             outgoing,
@@ -110,15 +110,15 @@ impl PhotoTransition {
             return true;
         }
         let pixels = if alpha == 255 {
-            &self.outgoing.bgra
+            &self.outgoing.pixels
         } else {
-            self.pixels.resize(self.outgoing.bgra.len(), 0);
+            self.pixels.resize(self.outgoing.pixels.len(), 0);
             if let Some(incoming) = &self.slide_in {
                 let columns = (self.outgoing.width * usize::from(255 - alpha) + 127) / 255;
                 slide(&self.outgoing, incoming, columns, &mut self.pixels);
             } else {
                 // Premultiplied BGRA reveals the incoming frame beneath the overlay.
-                for (dst, &src) in self.pixels.iter_mut().zip(&self.outgoing.bgra) {
+                for (dst, &src) in self.pixels.iter_mut().zip(&self.outgoing.pixels) {
                     *dst = ((u16::from(src) * u16::from(alpha) + 127) / 255) as u8;
                 }
             }
@@ -147,8 +147,8 @@ fn slide(outgoing: &Snapshot, incoming: &Snapshot, columns: usize, pixels: &mut 
     let shift = columns * 4;
     for ((dst, out), next) in pixels
         .chunks_exact_mut(stride)
-        .zip(outgoing.bgra.chunks_exact(stride))
-        .zip(incoming.bgra.chunks_exact(stride))
+        .zip(outgoing.pixels.chunks_exact(stride))
+        .zip(incoming.pixels.chunks_exact(stride))
     {
         let (left, right) = dst.split_at_mut(stride - shift);
         left.copy_from_slice(&out[shift..]);
@@ -176,12 +176,12 @@ mod tests {
         let shot = |values: [u8; 6]| Snapshot {
             width: 3,
             height: 2,
-            bgra: values.into_iter().flat_map(|value| [value; 4]).collect(),
+            pixels: values.into_iter().flat_map(|value| [value; 4]).collect(),
         };
         let outgoing = shot([1, 2, 3, 4, 5, 6]);
         let incoming = shot([7, 8, 9, 10, 11, 12]);
         let mut pixels = vec![0; 24];
         slide(&outgoing, &incoming, 1, &mut pixels);
-        assert_eq!(pixels, shot([2, 3, 7, 5, 6, 10]).bgra);
+        assert_eq!(pixels, shot([2, 3, 7, 5, 6, 10]).pixels);
     }
 }

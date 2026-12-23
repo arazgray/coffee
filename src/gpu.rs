@@ -1,8 +1,8 @@
 use crate::engine::Engine;
+use ash::vk;
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,42 +28,68 @@ pub struct DecoderGpu {
 pub struct Devices {
     pub renderer: Option<String>,
     pub decoders: Vec<DecoderGpu>,
+    prefer_vaapi: bool,
 }
 
-struct VulkanGpu<'a> {
-    name: &'a str,
-    vendor: &'a str,
-    id: &'a str,
-    kind: &'a str,
+struct VulkanGpu {
+    name: String,
+    vendor: u32,
+    id: u32,
+    kind: vk::PhysicalDeviceType,
+    vulkan_video: bool,
 }
 
-fn vulkan_gpus(summary: &str) -> impl Iterator<Item = VulkanGpu<'_>> {
-    summary.split("\nGPU").skip(1).filter_map(|section| {
-        let field = |key: &str| {
-            section
-                .lines()
-                .filter_map(|line| line.trim().split_once('='))
-                .find_map(|(name, value)| (name.trim() == key).then_some(value.trim()))
+fn vulkan_gpus() -> Vec<VulkanGpu> {
+    // Only query the identity fields Coffee needs. vulkaninfo also probes
+    // presentation surfaces, queues, extensions and driver capabilities.
+    unsafe {
+        let Ok(loader) = ash::Entry::load() else {
+            return Vec::new();
         };
-        Some(VulkanGpu {
-            name: field("deviceName")?,
-            vendor: field("vendorID")?,
-            id: field("deviceID")?,
-            kind: field("deviceType")?.trim_start_matches("PHYSICAL_DEVICE_TYPE_"),
-        })
-    })
+        let Ok(instance) = loader.create_instance(&vk::InstanceCreateInfo::default(), None) else {
+            return Vec::new();
+        };
+        let devices = instance
+            .enumerate_physical_devices()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|device| {
+                let props = instance.get_physical_device_properties(device);
+                let vulkan_video = instance
+                    .enumerate_device_extension_properties(device)
+                    .is_ok_and(|extensions| {
+                        extensions.iter().any(|ext| {
+                            ext.extension_name_as_c_str().ok()
+                                == Some(vk::KHR_VIDEO_DECODE_QUEUE_NAME)
+                        })
+                    });
+                Some(VulkanGpu {
+                    name: props
+                        .device_name_as_c_str()
+                        .ok()?
+                        .to_string_lossy()
+                        .into_owned(),
+                    vendor: props.vendor_id,
+                    id: props.device_id,
+                    kind: props.device_type,
+                    vulkan_video,
+                })
+            })
+            .collect();
+        instance.destroy_instance(None);
+        devices
+    }
 }
 
-fn pci_id(device: &Path) -> Option<(String, String)> {
+fn pci_id(device: &Path) -> Option<(u32, u32)> {
     let read = |name| {
-        fs::read_to_string(device.join(name))
-            .ok()
-            .map(|s| s.trim().to_owned())
+        let value = fs::read_to_string(device.join(name)).ok()?;
+        u32::from_str_radix(value.trim().strip_prefix("0x")?, 16).ok()
     };
     Some((read("vendor")?, read("device")?))
 }
 
-fn display_gpu(drm: &Path, gpus: &[VulkanGpu<'_>]) -> Option<String> {
+fn display_gpu(drm: &Path, gpus: &[VulkanGpu]) -> Option<String> {
     let mut outputs: Vec<_> = fs::read_dir(drm)
         .ok()?
         .flatten()
@@ -84,8 +110,8 @@ fn display_gpu(drm: &Path, gpus: &[VulkanGpu<'_>]) -> Option<String> {
     outputs.sort();
     outputs
         .iter()
-        .find_map(|(_, vendor, id)| gpus.iter().find(|g| g.vendor == vendor && g.id == id))
-        .map(|gpu| gpu.name.to_owned())
+        .find_map(|&(_, vendor, id)| gpus.iter().find(|g| g.vendor == vendor && g.id == id))
+        .map(|gpu| gpu.name.clone())
 }
 
 impl Devices {
@@ -97,22 +123,16 @@ impl Devices {
     }
 
     pub fn discover() -> Self {
-        let listing = Command::new("vulkaninfo")
-            .arg("--summary")
-            .output()
-            .ok()
-            .filter(|r| r.status.success())
-            .map(|r| String::from_utf8_lossy(&r.stdout).into_owned())
-            .unwrap_or_default();
-        let gpus: Vec<_> = vulkan_gpus(&listing).collect();
+        let gpus = vulkan_gpus();
         let drm = Path::new("/sys/class/drm");
         let wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|name| !name.is_empty());
+        let display = display_gpu(drm, &gpus);
         let renderer = if !wayland {
             None
         } else {
             match env::var("KAHVE_VULKAN_DEVICE") {
                 Ok(device) => (!device.is_empty()).then_some(device),
-                Err(_) => display_gpu(drm, &gpus),
+                Err(_) => display.clone(),
             }
         };
         let mut render_nodes = fs::read_dir(drm)
@@ -136,24 +156,24 @@ impl Devices {
             let gpu = gpus.iter().find(|g| g.vendor == vendor && g.id == id);
             let node = path.file_name().unwrap().to_string_lossy();
             let key = pci.as_deref().unwrap_or(&node);
-            if vendor == "0x10de" {
-                nvidia.push(gpu.map_or("NVIDIA dedicated GPU", |g| g.name).to_owned());
+            if vendor == 0x10de {
+                nvidia.push(gpu.map_or("NVIDIA dedicated GPU", |g| &g.name).to_owned());
                 continue;
             }
-            let brand = match vendor.as_str() {
-                "0x8086" => "Intel GPU",
-                "0x1002" => "AMD GPU",
+            let brand = match vendor {
+                0x8086 => "Intel GPU",
+                0x1002 => "AMD GPU",
                 _ => continue,
             };
-            let name = gpu.map(|g| g.name).unwrap_or(brand);
+            let name = gpu.map_or(brand, |g| &g.name);
             let role = match gpu.map(|g| g.kind) {
-                Some("INTEGRATED_GPU") => "Integrated · ",
-                Some("DISCRETE_GPU") => "Dedicated · ",
+                Some(vk::PhysicalDeviceType::INTEGRATED_GPU) => "Integrated · ",
+                Some(vk::PhysicalDeviceType::DISCRETE_GPU) => "Dedicated · ",
                 _ => "",
             };
             let direct = wayland
                 && gpu.is_some_and(|g| {
-                    renderer.as_deref() == Some(g.name)
+                    renderer.as_deref() == Some(g.name.as_str())
                         && gpus.iter().filter(|other| other.name == g.name).count() == 1
                 });
             decoders.push(DecoderGpu {
@@ -169,7 +189,7 @@ impl Devices {
                 },
             });
         }
-        if !nvidia.is_empty() || gpus.iter().any(|g| g.vendor == "0x10de") {
+        if !nvidia.is_empty() || gpus.iter().any(|g| g.vendor == 0x10de) {
             let name = if nvidia.len() == 1 {
                 format!("Dedicated · {}", nvidia[0])
             } else {
@@ -181,12 +201,33 @@ impl Devices {
                 backend: Backend::Nvdec,
             });
         }
-        Self { renderer, decoders }
+        // On a known Intel/AMD display GPU without Vulkan Video, begin with
+        // VA-API instead of repeatedly probing unsupported decode backends.
+        // Leave the full auto fallback available for other codecs/drivers.
+        let preferred = renderer.as_ref().or(display.as_ref());
+        let prefer_vaapi = preferred.is_some_and(|name| {
+            gpus.iter().any(|gpu| {
+                &gpu.name == name && matches!(gpu.vendor, 0x8086 | 0x1002) && !gpu.vulkan_video
+            })
+        });
+        Self {
+            renderer,
+            decoders,
+            prefer_vaapi,
+        }
+    }
+
+    pub fn automatic_hwdec(&self) -> &'static str {
+        if self.prefer_vaapi {
+            "vaapi,vaapi-copy,auto-safe"
+        } else {
+            "auto-safe"
+        }
     }
 
     pub fn apply(&self, mpv: &Engine, choice: DecodeChoice) -> Result<(), String> {
         let mode = match choice {
-            DecodeChoice::Auto => "auto-safe",
+            DecodeChoice::Auto => self.automatic_hwdec(),
             DecodeChoice::Software => "no",
             DecodeChoice::Gpu(i) => match &self
                 .decoders
@@ -251,14 +292,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_vulkan_gpu_identity_and_type() {
-        let sample = "Devices:\nGPU0:\n vendorID = 0x10de\n deviceID = 0x1d10\n deviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\n deviceName = Discrete\nGPU1:\n vendorID = 0x8086\n deviceID = 0x5917\n deviceType = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU\n deviceName = Integrated";
-        let gpus = vulkan_gpus(sample).collect::<Vec<_>>();
-        assert_eq!(gpus.len(), 2);
-        assert_eq!(gpus[0].kind, "DISCRETE_GPU");
-        assert_eq!(gpus[1].kind, "INTEGRATED_GPU");
-        assert_eq!(gpus[1].vendor, "0x8086");
-        assert_eq!(gpus[1].id, "0x5917");
-        assert_eq!(gpus[1].name, "Integrated");
+    fn prefers_the_gpu_driving_the_connected_internal_display() {
+        let tmp = tempfile::tempdir().unwrap();
+        let drm = tmp.path();
+        for (card, output, vendor, id) in [
+            ("card0", "DP-1", "0x10de", "0x1d10"),
+            ("card1", "eDP-1", "0x8086", "0x5917"),
+        ] {
+            let device = drm.join(card).join("device");
+            fs::create_dir_all(&device).unwrap();
+            fs::write(device.join("vendor"), vendor).unwrap();
+            fs::write(device.join("device"), id).unwrap();
+            let output = drm.join(format!("{card}-{output}"));
+            fs::create_dir_all(&output).unwrap();
+            fs::write(output.join("status"), "connected\n").unwrap();
+            fs::write(output.join("enabled"), "enabled\n").unwrap();
+        }
+        let gpus = [
+            VulkanGpu {
+                name: "Discrete".into(),
+                vendor: 0x10de,
+                id: 0x1d10,
+                kind: vk::PhysicalDeviceType::DISCRETE_GPU,
+                vulkan_video: false,
+            },
+            VulkanGpu {
+                name: "Integrated".into(),
+                vendor: 0x8086,
+                id: 0x5917,
+                kind: vk::PhysicalDeviceType::INTEGRATED_GPU,
+                vulkan_video: false,
+            },
+        ];
+        assert_eq!(display_gpu(drm, &gpus).as_deref(), Some("Integrated"));
     }
 }

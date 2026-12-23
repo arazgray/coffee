@@ -311,7 +311,16 @@ impl Media {
     }
 
     pub fn read(mpv: &Engine) -> Self {
+        let mut media = Self::read_metadata(mpv);
+        media.read_queue(mpv);
+        media
+    }
+
+    pub fn read_metadata(mpv: &Engine) -> Self {
         let path = string(&mpv.get("path"));
+        if path.is_empty() {
+            return Self::default();
+        }
         let format = string(&mpv.get("file-format"));
         let hls = is_stream(&path)
             && (format.contains("hls")
@@ -355,9 +364,7 @@ impl Media {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or(&title);
-        let kind = if path.is_empty() {
-            Kind::Empty
-        } else if image_path(&path) {
+        let kind = if image_path(&path) {
             Kind::Image
         } else if tracks.iter().any(|item| item.kind == "audio")
             && !tracks
@@ -439,11 +446,11 @@ impl Media {
         };
         let infos = match kind {
             Kind::Image => vec![
-                ("Format".into(), label(string(&mpv.get("file-format")))),
+                ("Format".into(), label(format)),
                 ("Resolution".into(), resolution),
             ],
             Kind::Music => vec![
-                ("Format".into(), label(string(&mpv.get("file-format")))),
+                ("Format".into(), label(format)),
                 (
                     "Audio codec".into(),
                     label(string(&mpv.get("audio-codec-name"))),
@@ -456,7 +463,7 @@ impl Media {
                 ("Album".into(), album.clone()),
             ],
             _ => vec![
-                ("Format".into(), label(string(&mpv.get("file-format")))),
+                ("Format".into(), label(format)),
                 ("Video codec".into(), label(string(&video["codec-desc"]))),
                 (
                     "Audio codec".into(),
@@ -479,17 +486,6 @@ impl Media {
                 ),
             ],
         };
-        let playlist = mpv
-            .get("playlist")
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|item| item["filename"].as_str().map(str::to_owned))
-            .collect();
-        let index = mpv
-            .get("playlist-pos")
-            .as_i64()
-            .and_then(|i| usize::try_from(i).ok());
         Self {
             path,
             title,
@@ -500,8 +496,6 @@ impl Media {
             album,
             infos,
             tracks,
-            playlist,
-            index,
             source_range,
             output_range,
             tone_signal,
@@ -510,7 +504,22 @@ impl Media {
             high_rate_4k,
             hls,
             video_crop,
+            ..Self::default()
         }
+    }
+
+    pub fn read_queue(&mut self, mpv: &Engine) {
+        self.playlist = mpv
+            .get("playlist")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["filename"].as_str().map(str::to_owned))
+            .collect();
+        self.index = mpv
+            .get("playlist-pos")
+            .as_i64()
+            .and_then(|i| usize::try_from(i).ok());
     }
 }
 
@@ -587,9 +596,13 @@ pub enum RepeatMode {
 
 impl RepeatMode {
     pub fn read(mpv: &crate::engine::Engine) -> Self {
-        if mpv.get("loop-file").as_str() == Some("inf") {
+        Self::from_loops(&mpv.get("loop-file"), &mpv.get("loop-playlist"))
+    }
+
+    pub fn from_loops(file: &Value, playlist: &Value) -> Self {
+        if file.as_str() == Some("inf") {
             Self::One
-        } else if mpv.get("loop-playlist").as_str() == Some("inf") {
+        } else if playlist.as_str() == Some("inf") {
             Self::Playlist
         } else {
             Self::Off

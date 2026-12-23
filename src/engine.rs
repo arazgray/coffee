@@ -3,8 +3,10 @@
 use libloading::Library;
 use serde_json::{Map, Value};
 use std::{
-    cell::{Cell, RefCell},
+    borrow::Cow,
+    cell::{Cell, Ref, RefCell},
     ffi::{CStr, CString, c_char, c_int, c_void},
+    io::{BufWriter, Write},
     os::raw::c_double,
     path::{Path, PathBuf},
     ptr, slice,
@@ -14,6 +16,29 @@ type Handle = *mut c_void;
 const MPV_FORMAT_NODE: c_int = 6;
 const PLAYLIST_OBSERVER: u64 = 1;
 const UNLOAD_HOOK: u64 = 2;
+const HUD_OBSERVER: u64 = 100;
+const HUD_PROPERTIES: &[&str] = &[
+    "osd-dimensions",
+    "seekable",
+    "duration",
+    "pause",
+    "mute",
+    "loop-file",
+    "loop-playlist",
+    "fullscreen",
+    "window-maximized",
+    "border",
+    "paused-for-cache",
+    "eof-reached",
+    "time-pos",
+    "demuxer-cache-duration",
+    "volume",
+    "speed",
+    "play-direction",
+    "partially-seekable",
+    #[cfg(target_os = "macos")]
+    "display-hidpi-scale",
+];
 
 #[repr(C)]
 union NodeData {
@@ -50,6 +75,13 @@ struct MpvEvent {
     error: c_int,
     reply_userdata: u64,
     data: *mut c_void,
+}
+
+#[repr(C)]
+struct PropertyChange {
+    _name: *const c_char,
+    format: c_int,
+    data: *const Node,
 }
 
 #[repr(C)]
@@ -255,6 +287,22 @@ pub struct Engine {
     cache: Option<crate::preload::Cache>,
     stream_slot: Box<crate::preload::StreamSlot>,
     photo_zoom: Cell<crate::state::PhotoZoom>,
+    hud_properties: RefCell<[Option<Value>; HUD_PROPERTIES.len()]>,
+}
+
+pub struct HudProperties<'a> {
+    engine: &'a Engine,
+    values: Ref<'a, [Option<Value>; HUD_PROPERTIES.len()]>,
+}
+
+impl HudProperties<'_> {
+    pub fn get(&self, name: &str) -> Cow<'_, Value> {
+        HUD_PROPERTIES
+            .iter()
+            .position(|&property| property == name)
+            .and_then(|index| self.values[index].as_ref())
+            .map_or_else(|| Cow::Owned(self.engine.get(name)), Cow::Borrowed)
+    }
 }
 
 struct PendingMidi {
@@ -271,7 +319,7 @@ enum Output {
 pub struct Snapshot {
     pub width: usize,
     pub height: usize,
-    pub bgra: Vec<u8>,
+    pub pixels: Vec<u8>,
 }
 
 const SNAPSHOT_ARGS: [*const c_char; 4] = [
@@ -283,16 +331,40 @@ const SNAPSHOT_ARGS: [*const c_char; 4] = [
 const PHOTO_SNAPSHOT_ARGS: [*const c_char; 4] = [
     c"screenshot-raw".as_ptr(),
     c"video".as_ptr(),
-    c"bgra".as_ptr(),
+    c"rgba".as_ptr(),
     ptr::null(),
 ];
 const MAX_PHOTO_PIXELS: u64 = 64 * 1024 * 1024;
 
 impl Engine {
+    pub fn append_files<'a>(
+        &self,
+        files: impl Iterator<Item = &'a Path> + Clone,
+    ) -> Result<(), String> {
+        // One libmpv round trip for a local album or queue. Don't put URLs
+        // or filenames the line-based format can't represent into the list.
+        if files.clone().nth(15).is_some()
+            && files.clone().all(|path| {
+                path.is_absolute()
+                    && path
+                        .to_str()
+                        .is_some_and(|line| line.trim() == line && !line.contains(['\r', '\n']))
+            })
+            && let Ok(list) = file_list(files.clone())
+        {
+            return self.command(&["loadlist", &list.path().to_string_lossy(), "append"]);
+        }
+        for path in files {
+            self.command(&["loadfile", &path.to_string_lossy(), "append"])?;
+        }
+        Ok(())
+    }
+
     pub fn create(
         input_conf: Option<&Path>,
         headless: bool,
         vulkan_device: Option<&str>,
+        automatic_hwdec: &str,
     ) -> Result<Self, String> {
         Self::create_with_output(
             input_conf,
@@ -302,11 +374,12 @@ impl Engine {
                 Output::Window
             },
             vulkan_device,
+            automatic_hwdec,
         )
     }
 
     pub fn soundtrack(path: &str, volume: f64, muted: bool) -> Result<Self, String> {
-        let mpv = Self::create_with_output(None, Output::Soundtrack, None)?;
+        let mpv = Self::create_with_output(None, Output::Soundtrack, None, "auto-safe")?;
         mpv.set("volume", &volume.to_string())?;
         mpv.set("mute", if muted { "yes" } else { "no" })?;
         mpv.command(&["loadfile", path])?;
@@ -317,6 +390,7 @@ impl Engine {
         input_conf: Option<&Path>,
         output: Output,
         vulkan_device: Option<&str>,
+        automatic_hwdec: &str,
     ) -> Result<Self, String> {
         let api = Api::load()?;
         let handle = unsafe { (api.create)() };
@@ -333,6 +407,7 @@ impl Engine {
             cache: (!matches!(output, Output::Soundtrack)).then(crate::preload::Cache::new),
             stream_slot: Box::default(),
             photo_zoom: Cell::default(),
+            hud_properties: RefCell::new(Default::default()),
         };
         let options = [
             ("config", "no"),
@@ -344,6 +419,10 @@ impl Engine {
             ("input-vo-keyboard", "yes"),
             ("load-scripts", "no"),
             ("load-context-menu", "no"),
+            ("load-stats-overlay", "no"),
+            ("load-console", "no"),
+            ("load-select", "no"),
+            ("load-positioning", "no"),
             ("ytdl", "no"),
             ("keep-open", "yes"),
             ("resume-playback", "no"),
@@ -387,7 +466,7 @@ impl Engine {
             for (key, value) in [
                 ("vo", "gpu-next"),
                 ("force-window", "immediate"),
-                ("hwdec", "auto-safe"),
+                ("hwdec", automatic_hwdec),
                 ("target-colorspace-hint", "auto"),
                 ("target-colorspace-hint-mode", "target"),
                 ("geometry", &geometry),
@@ -579,8 +658,7 @@ impl Engine {
         if pixels == 0 || pixels > 16 * 1024 * 1024 {
             return None;
         }
-        // Capture the complete presentation area (including letterboxing)
-        // without the UI. The new frame is still rendered by the same VO.
+        // Scaled, opaque BGRA for libmpv's bitmap overlay.
         self.capture(&SNAPSHOT_ARGS, 16 * 1024 * 1024)
     }
 
@@ -592,8 +670,8 @@ impl Engine {
         if pixels == 0 || pixels > MAX_PHOTO_PIXELS {
             return None;
         }
-        // The unscaled video capture applies the displayed orientation but
-        // excludes pan, zoom, letterboxing, and the on-screen controls.
+        // Unscaled, opaque RGBA for the editor. This applies the displayed
+        // orientation but excludes pan, zoom, letterboxing and controls.
         self.capture(&PHOTO_SNAPSHOT_ARGS, MAX_PHOTO_PIXELS as usize)
     }
 
@@ -647,6 +725,28 @@ impl Engine {
             Err(self.api.error(code))
         } else {
             Ok(())
+        }
+    }
+
+    pub fn watch_hud(&self) {
+        for (index, name) in HUD_PROPERTIES.iter().enumerate() {
+            let name = CString::new(*name).unwrap();
+            // Unsupported properties keep using the normal synchronous read.
+            unsafe {
+                (self.api.observe_property)(
+                    self.handle,
+                    HUD_OBSERVER + index as u64,
+                    name.as_ptr(),
+                    MPV_FORMAT_NODE,
+                );
+            }
+        }
+    }
+
+    pub fn hud_properties(&self) -> HudProperties<'_> {
+        HudProperties {
+            engine: self,
+            values: self.hud_properties.borrow(),
         }
     }
 
@@ -725,6 +825,25 @@ impl Engine {
                 }
             }
             22 if event.reply_userdata == PLAYLIST_OBSERVER => Event::PlaylistChanged,
+            22 if (HUD_OBSERVER..HUD_OBSERVER + HUD_PROPERTIES.len() as u64)
+                .contains(&event.reply_userdata) =>
+            {
+                let change = unsafe { event.data.cast::<PropertyChange>().as_ref()? };
+                let value = if change.format == MPV_FORMAT_NODE {
+                    unsafe {
+                        change
+                            .data
+                            .as_ref()
+                            .map_or(Value::Null, |node| to_value(node))
+                    }
+                } else {
+                    // libmpv also reports a transition to "unavailable".
+                    Value::Null
+                };
+                self.hud_properties.borrow_mut()[(event.reply_userdata - HUD_OBSERVER) as usize] =
+                    Some(value);
+                Event::Changed
+            }
             25 => {
                 let id = unsafe { event.data.cast::<Hook>().as_ref()?.id };
                 if event.reply_userdata == UNLOAD_HOOK {
@@ -861,6 +980,20 @@ impl Engine {
     }
 }
 
+fn file_list<'a>(
+    files: impl Iterator<Item = &'a Path>,
+) -> std::io::Result<tempfile::NamedTempFile> {
+    let list = tempfile::Builder::new().suffix(".m3u").tempfile()?;
+    let mut out = BufWriter::new(list.as_file());
+    writeln!(out, "#EXTM3U")?;
+    for path in files {
+        writeln!(out, "{}", path.display())?;
+    }
+    out.flush()?;
+    drop(out);
+    Ok(list)
+}
+
 unsafe fn copy_snapshot(node: &Node, max_pixels: usize) -> Option<Snapshot> {
     if node.format != 8 {
         return None;
@@ -902,18 +1035,22 @@ unsafe fn copy_snapshot(node: &Node, max_pixels: usize) -> Option<Snapshot> {
             return None;
         }
         let src = slice::from_raw_parts(data.data, required);
-        let mut bgra = Vec::new();
-        bgra.try_reserve_exact(length).ok()?;
-        for y in 0..height {
-            bgra.extend_from_slice(&src[y * stride..y * stride + row]);
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(length).ok()?;
+        if stride == row {
+            pixels.extend_from_slice(src);
+        } else {
+            for y in 0..height {
+                pixels.extend_from_slice(&src[y * stride..y * stride + row]);
+            }
         }
-        for pixel in bgra.as_chunks_mut::<4>().0 {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
             pixel[3] = 255;
         }
         Some(Snapshot {
             width,
             height,
-            bgra,
+            pixels,
         })
     }
 }

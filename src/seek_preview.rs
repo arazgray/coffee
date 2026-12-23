@@ -131,11 +131,16 @@ pub struct Preview {
     drawn: Option<(Image, Bounds)>,
     hovering: bool,
     unavailable: bool,
+    warm_after: Option<Instant>,
 }
 
 impl Preview {
     pub fn source(&mut self, mpv: &Engine, source: Option<(PathBuf, bool)>) {
         self.source = source;
+        self.warm_after = self
+            .source
+            .as_ref()
+            .map(|_| Instant::now() + Duration::from_millis(750));
         self.generation = self.generation.wrapping_add(1);
         self.index = None;
         self.requested.clear();
@@ -308,12 +313,15 @@ impl Preview {
         allowed: bool,
     ) -> bool {
         self.collect();
-        if allowed {
-            self.start_index(duration);
-        } else {
+        if !allowed {
             self.cancel_jobs();
         }
         let request = request.filter(|_| self.source.is_some() && allowed && !self.unavailable);
+        // First playback shouldn't compete with a background decoder. An
+        // early hover can still ask for the one frame it needs immediately.
+        if allowed && self.warm_after.is_some_and(|due| Instant::now() >= due) {
+            self.start_index(duration);
+        }
         self.hovering = request.is_some();
         let Some((seconds, bounds)) = request else {
             if let Some((_, _, work)) = &self.demand {

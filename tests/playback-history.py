@@ -673,6 +673,13 @@ def main(executable, probe):
                          f"{document.suffix} did not open the MIDI file as playable audio")
                     assert [entry["filename"] for entry in app.get("playlist")] == [str(midi), str(c)]
             print("Verified PLS and XSPF imports in the playlist UI, including a queued Standard MIDI file.")
+            with player(a, locate=c) as app:
+                app.click("Open")
+                app.click("Add files to queue")
+                wait(lambda: app.get("playlist-count") == 2, "Add did not append a file")
+                app.call("keypress", "l")
+                wait(lambda: app.label("02  next.mp4"), "The HUD did not show the appended file")
+                assert app.get("path") == str(a), "Adding interrupted the current video"
             check_slideshow(player, root, trace)
         finally:
             server.shutdown()

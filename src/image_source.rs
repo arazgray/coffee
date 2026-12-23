@@ -81,6 +81,21 @@ fn svg_fonts() -> Arc<usvg::fontdb::Database> {
     }))
 }
 
+#[cfg(not(target_os = "macos"))]
+fn svg_font_resolver() -> usvg::FontResolver<'static> {
+    let select = usvg::FontResolver::default_font_selector();
+    usvg::FontResolver {
+        select_font: Box::new(move |font, db| {
+            // Icons and outlined artwork don't need to scan the system fonts.
+            if db.faces().next().is_none() {
+                *db = svg_fonts();
+            }
+            select(font, db)
+        }),
+        ..Default::default()
+    }
+}
+
 fn svg_render_size(size: usvg::Size) -> (tiny_skia::IntSize, f32) {
     let (w, h) = (f64::from(size.width()), f64::from(size.height()));
     // Use the intrinsic size unless it would require a very large bitmap.
@@ -109,7 +124,7 @@ fn svg_preview(path: &Path) -> Result<NamedTempFile, String> {
     let options = usvg::Options {
         font_family: "serif".into(),
         #[cfg(not(target_os = "macos"))]
-        fontdb: svg_fonts(),
+        font_resolver: svg_font_resolver(),
         #[cfg(target_os = "macos")]
         font_resolver: mac_fonts::resolver(),
         image_href_resolver: usvg::ImageHrefResolver {

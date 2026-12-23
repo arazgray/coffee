@@ -522,13 +522,29 @@ impl Conversion {
             .tempfile()?;
         let mut out = BufWriter::new(lut.as_file());
         writeln!(out, "TITLE \"Coffee RWTMO\"\nLUT_3D_SIZE {LUT_EDGE}")?;
-        for [r, g, b] in Self::new(key).nodes() {
-            writeln!(out, "{r:.7} {g:.7} {b:.7}")?;
+        for rgb in Self::new(key).nodes() {
+            out.write_all(&cube_row(rgb))?;
         }
         out.flush()?;
         drop(out);
         Ok(lut)
     }
+}
+
+fn cube_row(rgb: [f32; 3]) -> [u8; 30] {
+    // These values are in [0, 1]. Serialize the same seven decimal places as
+    // {:.7} without invoking the general float formatter 786,432 times.
+    let mut row = *b"0.0000000 0.0000000 0.0000000\n";
+    for (value, field) in rgb.into_iter().zip(row.chunks_exact_mut(10)) {
+        debug_assert!((0.0..=1.0).contains(&value));
+        let mut digits = (f64::from(value) * 10_000_000.0).round_ties_even() as u32;
+        for digit in field[2..9].iter_mut().rev() {
+            *digit = b'0' + (digits % 10) as u8;
+            digits /= 10;
+        }
+        field[0] = b'0' + digits as u8;
+    }
+    row
 }
 
 type Finished = Receiver<io::Result<NamedTempFile>>;
@@ -643,6 +659,19 @@ impl Renderer {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn cube_rows_preserve_the_previous_decimal_encoding() {
+        for i in 0..=1000 {
+            let r = i as f32 / 1000.0;
+            let g = r.powf(2.2);
+            let b = 1.0 - r;
+            assert_eq!(
+                cube_row([r, g, b]),
+                format!("{r:.7} {g:.7} {b:.7}\n").as_bytes()
+            );
+        }
+    }
 
     fn near(a: f32, b: f32, epsilon: f32) {
         assert!((a - b).abs() <= epsilon, "{a} != {b} (±{epsilon})");

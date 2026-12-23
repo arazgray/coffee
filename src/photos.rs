@@ -51,15 +51,25 @@ impl PhotoFolder {
         let mut files = Vec::new();
         let mut clips = HashMap::<_, Vec<_>>::new();
         for entry in fs::read_dir(file.parent()?).ok()?.flatten() {
-            let path = entry.path();
-            if image_path(&path.to_string_lossy()) && path.is_file() {
-                files.push(path);
-            } else if path
+            let name = entry.file_name();
+            let name = Path::new(&name);
+            let image = image_path(&name.to_string_lossy());
+            let clip = name
                 .extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("mov"))
-                && path.is_file()
-                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-            {
+                .is_some_and(|s| s.eq_ignore_ascii_case("mov"));
+            if !(image || clip) {
+                continue;
+            }
+            let path = entry.path();
+            if !entry.file_type().map_or_else(
+                |_| path.is_file(),
+                |kind| kind.is_file() || (kind.is_symlink() && path.is_file()),
+            ) {
+                continue;
+            }
+            if image {
+                files.push(path);
+            } else if let Some(stem) = name.file_stem().and_then(|s| s.to_str()) {
                 clips
                     .entry(stem.to_ascii_lowercase())
                     .or_default()
@@ -223,6 +233,32 @@ mod tests {
         assert!(folder.select(&dir.join("Shot 14.jpg")));
         assert_eq!(folder.next_slide(), Some(dir.join("Shot 0.jpg").as_path()));
     }
+
+    #[test]
+    fn natural_order_keeps_case_insensitive_chunks_and_numeric_ties() {
+        let mut files = [
+            "é2.jpg",
+            "É10.jpg",
+            "a10.jpg",
+            "A2.jpg",
+            "a0002.jpg",
+            "a2.jpg",
+        ];
+        files.sort_unstable_by(|a, b| natural_order(a, b));
+        assert_eq!(
+            files,
+            [
+                "A2.jpg",
+                "a0002.jpg",
+                "a2.jpg",
+                "a10.jpg",
+                "é2.jpg",
+                "É10.jpg"
+            ]
+        );
+        assert_eq!(natural_order("a", "a1"), Ordering::Less);
+        assert_eq!(natural_order("a1", "a"), Ordering::Greater);
+    }
 }
 
 fn name(path: &Path) -> std::borrow::Cow<'_, str> {
@@ -230,30 +266,28 @@ fn name(path: &Path) -> std::borrow::Cow<'_, str> {
 }
 
 pub fn natural_order(a: &str, b: &str) -> Ordering {
-    fn parts(s: &str) -> Vec<(&str, bool)> {
-        let mut result = Vec::new();
-        let mut start = 0;
-        let mut numeric = None;
-        for (i, c) in s.char_indices() {
-            let current = c.is_ascii_digit();
-            if let Some(was_numeric) = numeric
-                && was_numeric != current
-            {
-                result.push((&s[start..i], was_numeric));
-                start = i;
-            }
-            numeric = Some(current);
-        }
-        if let Some(is_numeric) = numeric {
-            result.push((&s[start..], is_numeric));
-        }
-        result
+    fn part<'a>(tail: &mut &'a str) -> (&'a str, bool) {
+        let numeric = tail.as_bytes()[0].is_ascii_digit();
+        // Non-ASCII bytes are never digits, so this is a UTF-8 boundary.
+        let end = tail
+            .bytes()
+            .position(|c| c.is_ascii_digit() != numeric)
+            .unwrap_or(tail.len());
+        let (part, rest) = tail.split_at(end);
+        *tail = rest;
+        (part, numeric)
     }
-    let (left, right) = (parts(a), parts(b));
-    for ((one, num_a), (two, num_b)) in left.iter().zip(&right) {
-        let order = if *num_a && *num_b {
+    let (mut left, mut right) = (a, b);
+    while !left.is_empty() && !right.is_empty() {
+        let (one, num_a) = part(&mut left);
+        let (two, num_b) = part(&mut right);
+        let order = if num_a && num_b {
             let (one, two) = (one.trim_start_matches('0'), two.trim_start_matches('0'));
             one.len().cmp(&two.len()).then_with(|| one.cmp(two))
+        } else if one.is_ascii() && two.is_ascii() {
+            one.bytes()
+                .map(|b| b.to_ascii_lowercase())
+                .cmp(two.bytes().map(|b| b.to_ascii_lowercase()))
         } else {
             one.to_lowercase().cmp(&two.to_lowercase())
         };
@@ -261,5 +295,8 @@ pub fn natural_order(a: &str, b: &str) -> Ordering {
             return order;
         }
     }
-    left.len().cmp(&right.len()).then_with(|| a.cmp(b))
+    left.is_empty()
+        .cmp(&right.is_empty())
+        .reverse()
+        .then_with(|| a.cmp(b))
 }

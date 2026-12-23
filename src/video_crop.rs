@@ -404,6 +404,10 @@ impl Plan {
             .is_ok_and(|file| file.len() == self.bytes && file.modified().ok() == self.modified)
     }
 
+    pub fn reusable_for(&self, path: &Path) -> bool {
+        self.path == path && self.modified.is_some() && self.unchanged()
+    }
+
     fn change(&self, (x, y, w, h): Bounds) -> Result<(Header, (u32, u32)), String> {
         let frame = self.header.size().unwrap();
         let (iw, ih) = (frame.0 as i32, frame.1 as i32);

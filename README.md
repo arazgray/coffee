@@ -20,15 +20,15 @@
 
 ## Download
 
-**Coffee 1.18.1** · [Latest release](https://github.com/arazgray/coffee/releases/latest) · [SHA-256 checksums](https://github.com/arazgray/coffee/releases/download/v1.18.1/SHA256SUMS.txt)
+**Coffee 1.19** · [Latest release](https://github.com/arazgray/coffee/releases/latest) · [SHA-256 checksums](https://github.com/arazgray/coffee/releases/download/v1.19/SHA256SUMS.txt)
 
 | OS | Architecture |
 | --- | --- |
-| Linux — Ubuntu, Kubuntu, Debian (`.deb`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.18.1/coffee-1.18.1-amd64.deb) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.18.1/coffee-1.18.1-arm64.deb) |
-| Linux — Fedora (`.rpm`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.18.1/coffee-media-player-1.18.1-1.x86_64.rpm) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.18.1/coffee-media-player-1.18.1-1.aarch64.rpm) |
-| Linux — Arch and other distributions (`.tar.gz`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.18.1/coffee-1.18.1-linux-x86_64.tar.gz) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.18.1/coffee-1.18.1-linux-aarch64.tar.gz) |
-| macOS (`.zip`) | [Apple Silicon (ARM64)](https://github.com/arazgray/coffee/releases/download/v1.18.1/coffee-1.18.1-macos-arm64.zip) · [Intel (x86-64)](https://github.com/arazgray/coffee/releases/download/v1.18.1/coffee-1.18.1-macos-x86_64.zip) |
-| Windows x64 | [Setup (.exe)](https://github.com/arazgray/coffee/releases/download/v1.18.1/coffee-1.18.1-windows-x86_64-setup.exe) · [Portable (.zip)](https://github.com/arazgray/coffee/releases/download/v1.18.1/coffee-1.18.1-windows-x86_64.zip) · [Runtime sources](https://github.com/arazgray/coffee/releases/download/v1.18.1/coffee-1.18.1-windows-x86_64-runtime-sources.zip) |
+| Linux — Ubuntu, Kubuntu, Debian (`.deb`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.19/coffee-1.19.0-amd64.deb) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.19/coffee-1.19.0-arm64.deb) |
+| Linux — Fedora (`.rpm`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.19/coffee-media-player-1.19.0-1.x86_64.rpm) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.19/coffee-media-player-1.19.0-1.aarch64.rpm) |
+| Linux — Arch and other distributions (`.tar.gz`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.19/coffee-1.19.0-linux-x86_64.tar.gz) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.19/coffee-1.19.0-linux-aarch64.tar.gz) |
+| macOS (`.zip`) | [Apple Silicon (ARM64)](https://github.com/arazgray/coffee/releases/download/v1.19/coffee-1.19.0-macos-arm64.zip) · [Intel (x86-64)](https://github.com/arazgray/coffee/releases/download/v1.19/coffee-1.19.0-macos-x86_64.zip) |
+| Windows x64 | [Setup (.exe)](https://github.com/arazgray/coffee/releases/download/v1.19/coffee-1.19.0-windows-x86_64-setup.exe) · [Portable (.zip)](https://github.com/arazgray/coffee/releases/download/v1.19/coffee-1.19.0-windows-x86_64.zip) · [Runtime sources](https://github.com/arazgray/coffee/releases/download/v1.19/coffee-1.19.0-windows-x86_64-runtime-sources.zip) |
 
 ## Install
 
@@ -143,6 +143,10 @@ Open **Custom Mapping** to override source peak, HDR reference white, and highli
 On Linux with libmpv 0.41, the [render test](tests/hdr-tone-mapping.py) checks the PQ ramp and saturated swatches, HLG, metadata fallback, the manual controls, and SDR and PQ-output bypasses. Against GPU-composited Chrome 158.0.8127.88, the seven neutral PQ samples matched within two 8-bit sRGB codes per channel. The seven saturated swatches matched the scalar RWTMO reference within two codes on this setup, but differed from Chrome by up to 19 codes in one channel. Coffee does not reproduce Chrome's full color pipeline pixel for pixel.
 
 **Video info** shows the actual decoder, display target, and dropped frames. Choosing a GPU cannot accelerate a codec that it does not support. The default rendering mode switches to lighter scaling and disables renderer peak detection for 4K at 50 fps or above. HDR presentation still depends on the GPU, driver, and display.
+
+## Performance
+
+In the Linux benchmark, Coffee 1.19 reached the first frame of a 1080p H.264 video in **0.97 s instead of 2.16 s** (55% less time). Opening a 1,000-item playlist fell from **604 ms to 29 ms**, and rotating a 12 MP photo took **70 ms instead of 145 ms**. These are medians against 1.18.1 on the same machine. The [full benchmark](docs/performance.md) covers startup, playback, navigation, and editing, including cases that stayed flat or got slower.
 
 ## Artwork and license
 

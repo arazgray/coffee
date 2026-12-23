@@ -115,41 +115,39 @@ fn mouse_position(mpv: &Engine) -> Option<(i32, i32)> {
 
 impl Timings {
     fn read(mpv: &Engine) -> Self {
-        let dimensions = mpv.get("osd-dimensions");
+        let properties = mpv.hud_properties();
+        let get = |name| properties.get(name);
+        let dimensions = get("osd-dimensions");
         let size = (
             dimensions["w"].as_i64().unwrap_or_default() as i32,
             dimensions["h"].as_i64().unwrap_or_default() as i32,
         );
-        let seekable = mpv.get("seekable").as_bool() == Some(true);
-        let duration = mpv.get("duration").as_f64().unwrap_or_default();
+        let seekable = get("seekable").as_bool() == Some(true);
+        let duration = get("duration").as_f64().unwrap_or_default();
         Self {
-            paused: mpv.get("pause").as_bool().unwrap_or(true),
-            muted: mpv.get("mute").as_bool().unwrap_or(false),
-            repeat: RepeatMode::read(mpv),
-            fullscreen: mpv.get("fullscreen").as_bool().unwrap_or(false),
-            maximized: mpv.get("window-maximized").as_bool().unwrap_or(false),
-            border: mpv.get("border").as_bool().unwrap_or(false),
-            buffering: mpv.get("paused-for-cache").as_bool().unwrap_or(false),
-            eof: mpv.get("eof-reached").as_bool() == Some(true),
+            paused: get("pause").as_bool().unwrap_or(true),
+            muted: get("mute").as_bool().unwrap_or(false),
+            repeat: RepeatMode::from_loops(&get("loop-file"), &get("loop-playlist")),
+            fullscreen: get("fullscreen").as_bool().unwrap_or(false),
+            maximized: get("window-maximized").as_bool().unwrap_or(false),
+            border: get("border").as_bool().unwrap_or(false),
+            buffering: get("paused-for-cache").as_bool().unwrap_or(false),
+            eof: get("eof-reached").as_bool() == Some(true),
             duration,
-            position: mpv.get("time-pos").as_f64().unwrap_or_default(),
-            buffered: mpv
-                .get("demuxer-cache-duration")
-                .as_f64()
-                .unwrap_or_default(),
-            volume: mpv.get("volume").as_f64().unwrap_or(100.0),
-            speed: mpv.get("speed").as_f64().unwrap_or(1.0),
-            reverse: mpv.get("play-direction").as_str() == Some("backward"),
+            position: get("time-pos").as_f64().unwrap_or_default(),
+            buffered: get("demuxer-cache-duration").as_f64().unwrap_or_default(),
+            volume: get("volume").as_f64().unwrap_or(100.0),
+            speed: get("speed").as_f64().unwrap_or(1.0),
+            reverse: get("play-direction").as_str() == Some("backward"),
             seekable,
             resume_supported: seekable
                 && duration.is_finite()
                 && duration > 0.0
-                && mpv.get("partially-seekable").as_bool() != Some(true),
+                && get("partially-seekable").as_bool() != Some(true),
             dimensions: size,
             // Cocoa reports the video surface and pointer in backing pixels.
             #[cfg(target_os = "macos")]
-            backing_scale: mpv
-                .get("display-hidpi-scale")
+            backing_scale: get("display-hidpi-scale")
                 .as_f64()
                 .filter(|scale| scale.is_finite() && *scale > 0.0)
                 .unwrap_or(1.0),
@@ -417,6 +415,7 @@ struct App {
     editor: Option<Editor>,
     video_inspection: Option<i64>,
     video_edit: Option<VideoEdit>,
+    video_crop_plan: Option<std::sync::Arc<video_crop::Plan>>,
     copying_photo: bool,
     photo_clipboard: Option<arboard::Clipboard>,
     pending_click: Option<PendingClick>,
@@ -846,12 +845,25 @@ impl App {
     }
 
     fn refresh_media(&mut self) {
+        self.read_media(true);
+    }
+
+    fn read_media(&mut self, refresh_queue: bool) {
         if self.photo_switch.is_some() {
             // Keep the outgoing photo HUD until mpv has loaded the new
             // item. Several properties can become empty in between.
             return;
         }
-        self.media = Media::read(&self.mpv);
+        let mut media = Media::read_metadata(&self.mpv);
+        if refresh_queue {
+            media.read_queue(&self.mpv);
+        } else {
+            // Playlist notifications and explicit actions refresh this. Don't
+            // serialize thousands of entries merely to update decoder stats.
+            media.playlist = std::mem::take(&mut self.media.playlist);
+            media.index = self.media.index;
+        }
+        self.media = media;
         if self.media.kind == Kind::Video {
             self.subtitles.refresh(&self.mpv);
         }
@@ -912,9 +924,7 @@ impl App {
         };
         let result = (|| {
             self.mpv.command(&["loadfile", first, flag])?;
-            for path in rest {
-                self.mpv.command(&["loadfile", path, "append"])?;
-            }
+            self.mpv.append_files(rest.iter().map(Path::new))?;
             if let Some(start) = start {
                 self.menu = None;
                 self.focus = None;
@@ -976,13 +986,12 @@ impl App {
         {
             // Eagerly queue the siblings, not their pixels. Keep the
             // currently decoded still and don't touch an explicit playlist.
-            for (index, path) in folder.files().iter().enumerate() {
-                if index != folder.index {
-                    let _ = self
-                        .mpv
-                        .command(&["loadfile", &path.to_string_lossy(), "append"]);
-                }
-            }
+            let _ = self.mpv.append_files(
+                folder.files()[..folder.index]
+                    .iter()
+                    .chain(&folder.files()[folder.index + 1..])
+                    .map(PathBuf::as_path),
+            );
             if folder.index != 0 {
                 let _ = self
                     .mpv
@@ -1058,6 +1067,11 @@ impl App {
             }
         }
         self.queue_snapshot = QueueSnapshot::read(&self.mpv);
+        if self.photo_switch.is_none() {
+            // Coffee may already have updated its ID snapshot when it queued
+            // files. The HUD still needs the names from this notification.
+            self.media.read_queue(&self.mpv);
+        }
     }
 
     fn note(&mut self, text: impl Into<String>) {
@@ -1781,6 +1795,14 @@ impl App {
         }
         let id = self.active_file.ok_or("No video is loaded.")?;
         let path = PathBuf::from(&self.media.path);
+        if let Some(plan) = self
+            .video_crop_plan
+            .as_ref()
+            .filter(|plan| plan.reusable_for(&path))
+            .cloned()
+        {
+            return self.begin_video_editor(plan);
+        }
         let tx = self.tx.clone();
         self.video_inspection = Some(id);
         self.note("Checking video crop headers…");
@@ -1790,7 +1812,7 @@ impl App {
         Ok(())
     }
 
-    fn begin_video_editor(&mut self, plan: video_crop::Plan) -> Result<(), String> {
+    fn begin_video_editor(&mut self, plan: std::sync::Arc<video_crop::Plan>) -> Result<(), String> {
         let was_paused = self.mpv.get("pause").as_bool().unwrap_or(true);
         let rotation = self
             .mpv
@@ -1824,10 +1846,8 @@ impl App {
                 self.pending_click = None;
                 self.toast.0.clear();
                 self.editor = Some(editor);
-                self.video_edit = Some(VideoEdit {
-                    plan: std::sync::Arc::new(plan),
-                    was_paused,
-                });
+                self.video_crop_plan = Some(std::sync::Arc::clone(&plan));
+                self.video_edit = Some(VideoEdit { plan, was_paused });
                 Ok(())
             }
             Err(error) => {
@@ -1936,7 +1956,8 @@ impl App {
                     && self.editor.is_none()
                     && self.opening.is_none()
                     && self.prepared_track.is_none()
-                    && let Err(error) = result.and_then(|plan| self.begin_video_editor(plan))
+                    && let Err(error) =
+                        result.and_then(|plan| self.begin_video_editor(std::sync::Arc::new(plan)))
                 {
                     self.note(error);
                 }
@@ -2855,8 +2876,11 @@ impl App {
                 self.active_file = Some(id);
                 self.stream_progress = None;
                 self.reported_stream_end = None;
-                self.active_source = QueueSnapshot::read(&self.mpv)
-                    .index(id)
+                let known_index = self.queue_snapshot.index(id).filter(|index| {
+                    self.mpv.get(&format!("playlist/{index}/id")).as_i64() == Some(id)
+                });
+                self.active_source = known_index
+                    .or_else(|| QueueSnapshot::read(&self.mpv).index(id))
                     .and_then(|index| {
                         self.mpv
                             .get(&format!("playlist/{index}/filename"))
@@ -3252,7 +3276,7 @@ impl App {
             self.check_update();
             self.tick_slideshow();
             if last_metadata.elapsed() > Duration::from_millis(250) {
-                self.refresh_media();
+                self.read_media(false);
                 last_metadata = Instant::now();
             }
             if let Err(error) = self.update_tone_mapping() {
@@ -3593,7 +3617,7 @@ impl App {
 }
 
 fn smoke(path: &str, cached: bool) -> Result<(), String> {
-    let mpv = Engine::create(None, true, None)?;
+    let mpv = Engine::create(None, true, None, "auto-safe")?;
     let path = library::normalize(path).ok_or("Not a playable path")?;
     if cached {
         let source = Path::new(&path);
@@ -3726,8 +3750,14 @@ fn entry(
     fs::write(&input, bindings).map_err(|e| e.to_string())?;
     platform::ensure_dark_frame();
     let devices = Devices::discover();
-    let mpv = Engine::create(Some(&input), false, devices.renderer.as_deref())?;
+    let mpv = Engine::create(
+        Some(&input),
+        false,
+        devices.renderer.as_deref(),
+        devices.automatic_hwdec(),
+    )?;
     mpv.watch_playlist()?;
+    mpv.watch_hud();
     let history = if playback.is_some() {
         mpv.watch_unload()?;
         History::open()
@@ -3785,6 +3815,7 @@ fn entry(
         editor: None,
         video_edit: None,
         video_inspection: None,
+        video_crop_plan: None,
         copying_photo: false,
         photo_clipboard: None,
         pending_click: None,

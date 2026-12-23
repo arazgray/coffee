@@ -68,6 +68,8 @@ pub struct Editor {
     saved_revision: u64,
     latest_revision: u64,
     preview: Option<Bounds>,
+    preview_pixels: Option<Pixmap>,
+    crop_background: Option<Pixmap>,
 }
 
 struct BrushStroke {
@@ -117,6 +119,8 @@ impl Editor {
             saved_revision: 0,
             latest_revision: 0,
             preview: None,
+            preview_pixels: None,
+            crop_background: None,
         })
     }
 
@@ -292,6 +296,7 @@ impl Editor {
             }
         }
         self.preview = None;
+        self.crop_background = None;
     }
 
     pub fn apply(&mut self, action: Edit) -> Result<(), String> {
@@ -301,6 +306,7 @@ impl Editor {
             Edit::Tool(tool) => {
                 self.cancel_crop();
                 self.tool = (self.tool != Some(tool)).then_some(tool);
+                self.crop_background = None;
             }
             Edit::Width(width) => self.width = width,
             Edit::Color(index) => self.color = index,
@@ -315,7 +321,7 @@ impl Editor {
                 }
             }
             Edit::RotateLeft | Edit::RotateRight | Edit::FlipHorizontal | Edit::FlipVertical => {
-                self.pixels = Arc::new(transformed(&self.pixels, action)?);
+                transform(&mut self.pixels, action)?;
                 self.commit(Before::Transform(match action {
                     Edit::RotateLeft => Edit::RotateRight,
                     Edit::RotateRight => Edit::RotateLeft,
@@ -337,6 +343,7 @@ impl Editor {
         self.remember(revision, before);
         self.crop.clear();
         self.preview = None;
+        self.crop_background = None;
     }
 
     fn remember(&mut self, revision: u64, before: Before) {
@@ -352,15 +359,14 @@ impl Editor {
         let Some(step) = self.undo.back() else {
             return Ok(());
         };
-        let transform = match step.before {
-            Before::Transform(action) => Some(transformed(&self.pixels, action)?),
-            _ => None,
-        };
+        if let Before::Transform(action) = step.before {
+            transform(&mut self.pixels, action)?;
+        }
         let step = self.undo.pop_back().unwrap();
         self.undo_bytes -= step.before.bytes();
         match step.before {
             Before::Crop(previous) => self.pixels = previous,
-            Before::Transform(_) => self.pixels = Arc::new(transform.unwrap()),
+            Before::Transform(_) => {}
             Before::Stroke(tiles) => {
                 let image = Arc::make_mut(&mut self.pixels);
                 let width = image.width() as usize;
@@ -377,6 +383,7 @@ impl Editor {
         self.revision = step.revision;
         self.crop.clear();
         self.preview = None;
+        self.crop_background = None;
         Ok(())
     }
 
@@ -394,23 +401,35 @@ impl Editor {
             (w as f32 * ratio).round().max(1.0) as u32,
             (h as f32 * ratio).round().max(1.0) as u32,
         );
-        let Some(mut preview) = Pixmap::new(pw, ph) else {
+        let (iw, ih) = self.size();
+        let fits = |pixmap: &Pixmap| pixmap.width() == pw && pixmap.height() == ph;
+        if !self.preview_pixels.as_ref().is_some_and(fits) {
+            self.preview_pixels = Pixmap::new(pw, ph);
+        }
+        let Some(preview) = &mut self.preview_pixels else {
             return;
         };
-        let (iw, ih) = self.size();
-        let (sx, sy) = (pw as f32 / iw as f32, ph as f32 / ih as f32);
-        preview.draw_pixmap(
-            0,
-            0,
-            self.pixels.as_ref().as_ref(),
-            &PixmapPaint {
-                quality: FilterQuality::Bilinear,
-                ..PixmapPaint::default()
-            },
-            Transform::from_scale(sx, sy),
-            None,
-        );
-        self.crop.draw(&mut preview, (iw, ih));
+        if let Some(background) = self.crop_background.as_ref().filter(|pixmap| fits(pixmap)) {
+            // Moving a crop box changes its shading, not the underlying image.
+            preview.data_mut().copy_from_slice(background.data());
+        } else {
+            preview.fill(Color::TRANSPARENT);
+            preview.draw_pixmap(
+                0,
+                0,
+                self.pixels.as_ref().as_ref(),
+                &PixmapPaint {
+                    quality: FilterQuality::Bilinear,
+                    ..PixmapPaint::default()
+                },
+                Transform::from_scale(pw as f32 / iw as f32, ph as f32 / ih as f32),
+                None,
+            );
+            if self.tool == Some(Tool::Crop) {
+                self.crop_background = Some(preview.clone());
+            }
+        }
+        self.crop.draw(preview, (iw, ih));
         for pixel in preview.data_mut().as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
@@ -424,35 +443,55 @@ impl Editor {
     }
 }
 
-fn transformed(image: &Pixmap, action: Edit) -> Result<Pixmap, String> {
-    let (w, h) = (image.width(), image.height());
-    let (out_w, out_h) = if matches!(action, Edit::RotateLeft | Edit::RotateRight) {
-        (h, w)
-    } else {
-        (w, h)
-    };
-    let mut output = Pixmap::new(out_w, out_h).ok_or("Couldn’t transform this photo.")?;
-    let source = image.pixels();
-    for (i, pixel) in output.pixels_mut().iter_mut().enumerate() {
-        let (x, y) = (i as u32 % out_w, i as u32 / out_w);
-        let (sx, sy) = match action {
-            Edit::RotateLeft => (w - 1 - y, x),
-            Edit::RotateRight => (y, h - 1 - x),
-            Edit::FlipHorizontal => (w - 1 - x, y),
-            Edit::FlipVertical => (x, h - 1 - y),
-            _ => unreachable!(),
-        };
-        *pixel = source[(sy * w + sx) as usize];
+fn transform(image: &mut Arc<Pixmap>, action: Edit) -> Result<(), String> {
+    let (w, h) = (image.width() as usize, image.height() as usize);
+    match action {
+        Edit::FlipHorizontal => {
+            for row in Arc::make_mut(image).pixels_mut().chunks_exact_mut(w) {
+                row.reverse();
+            }
+        }
+        Edit::FlipVertical => {
+            let (top, bottom) = Arc::make_mut(image)
+                .pixels_mut()
+                .split_at_mut(h.div_ceil(2) * w);
+            for (a, b) in top.chunks_exact_mut(w).zip(bottom.rchunks_exact_mut(w)) {
+                a.swap_with_slice(b);
+            }
+        }
+        Edit::RotateLeft | Edit::RotateRight => {
+            let mut output =
+                Pixmap::new(h as u32, w as u32).ok_or("Couldn’t transform this photo.")?;
+            let (src, dst) = (image.pixels(), output.pixels_mut());
+            let right = action == Edit::RotateRight;
+            // A tiled transpose keeps the strided writes in cache.
+            const TILE: usize = 32;
+            for x0 in (0..w).step_by(TILE) {
+                let x1 = (x0 + TILE).min(w);
+                for y0 in (0..h).step_by(TILE) {
+                    let y1 = (y0 + TILE).min(h);
+                    for y in y0..y1 {
+                        for (x, &pixel) in (x0..x1).zip(&src[y * w + x0..y * w + x1]) {
+                            let (row, col) = if right {
+                                (x, h - 1 - y)
+                            } else {
+                                (w - 1 - x, y)
+                            };
+                            dst[row * h + col] = pixel;
+                        }
+                    }
+                }
+            }
+            *image = Arc::new(output);
+        }
+        _ => unreachable!(),
     }
-    Ok(output)
+    Ok(())
 }
 
-pub fn raster(mut snapshot: Snapshot) -> Result<Pixmap, String> {
-    for pixel in snapshot.bgra.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
+pub fn raster(snapshot: Snapshot) -> Result<Pixmap, String> {
     IntSize::from_wh(snapshot.width as u32, snapshot.height as u32)
-        .and_then(|size| Pixmap::from_vec(snapshot.bgra, size))
+        .and_then(|size| Pixmap::from_vec(snapshot.pixels, size))
         .ok_or_else(|| "Couldn’t read this photo’s pixels.".into())
 }
 
@@ -524,17 +563,48 @@ mod tests {
     use super::*;
 
     fn editor(w: usize, h: usize) -> Editor {
-        let bgra = (0..w * h).flat_map(|i| [0, 0, i as u8, 255]).collect();
+        let pixels = (0..w * h).flat_map(|i| [i as u8, 0, 0, 255]).collect();
         Editor::new(Snapshot {
             width: w,
             height: h,
-            bgra,
+            pixels,
         })
         .unwrap()
     }
 
     fn red(editor: &Editor) -> Vec<u8> {
         editor.pixels.pixels().iter().map(|p| p.red()).collect()
+    }
+
+    #[test]
+    fn rotations_handle_partial_tiles_and_flips_keep_shared_pixels_unchanged() {
+        let (w, h) = (65, 33);
+        let mut editor = editor(w, h);
+        let original = editor.pixels();
+        for action in [
+            Edit::RotateLeft,
+            Edit::RotateRight,
+            Edit::FlipHorizontal,
+            Edit::FlipVertical,
+        ] {
+            editor.apply(action).unwrap();
+            let after = red(&editor);
+            let (out_w, out_h) = editor.size();
+            for y in 0..out_h as usize {
+                for x in 0..out_w as usize {
+                    let (sx, sy) = match action {
+                        Edit::RotateLeft => (w - 1 - y, x),
+                        Edit::RotateRight => (y, h - 1 - x),
+                        Edit::FlipHorizontal => (w - 1 - x, y),
+                        Edit::FlipVertical => (x, h - 1 - y),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(after[y * out_w as usize + x], (sy * w + sx) as u8);
+                }
+            }
+            editor.apply(Edit::Undo).unwrap();
+            assert_eq!(editor.pixels().data(), original.data());
+        }
     }
 
     #[test]

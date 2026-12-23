@@ -1,11 +1,12 @@
 [package]
 name = "coffee"
-version = "1.18.1"
+version = "1.19.0"
 edition = "2024"
 description = "Coffee, a native libmpv media player"
 
 [dependencies]
 arboard = { version = "3.7", features = ["wayland-data-control"] }
+ash = { version = "0.38", default-features = false, features = ["loaded"] }
 image-webp = "0.2"
 imagesize = "0.15"
 libloading = "0.9"

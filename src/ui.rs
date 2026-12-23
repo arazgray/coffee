@@ -2554,7 +2554,23 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
         Menu::Playback => (v.w - pixels(20)).min(pixels(PLAYBACK_WIDTH)),
         _ => (v.w - pixels(20)).min(pixels(390)),
     };
+    let row_height = pixels(28);
+    let header = pixels(if menu == Menu::SubtitleFont { 70 } else { 34 });
+    let footer = pixels(match menu {
+        Menu::Playlist | Menu::Slideshow => 42,
+        Menu::Subtitles => 111,
+        _ => 8,
+    });
+    let available = match menu {
+        Menu::Context => v.h - 16 - header - footer,
+        menu if menu.is_slideshow() => {
+            v.h - bottom_height(v) - slideshow_anchor(v).y - 36 - header - footer
+        }
+        _ => v.h - bottom_height(v) - 48 - header - pixels(6) - footer,
+    };
+    let max_rows = (available / row_height).clamp(1, 12) as usize;
     let mut rows = Vec::new();
+    let mut first_row = 0;
     let mut track_heading = None;
     let title = match menu {
         Menu::Prepare => return,
@@ -2746,7 +2762,18 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
             if image { "PHOTO" } else { "PLAYBACK" }
         }
         Menu::Playlist => {
-            for (i, item) in v.media.playlist.iter().enumerate() {
+            // Only format titles and build controls for rows that can be seen.
+            first_row = v
+                .scroll
+                .min(v.media.playlist.len().saturating_sub(max_rows));
+            for (i, item) in v
+                .media
+                .playlist
+                .iter()
+                .enumerate()
+                .skip(first_row)
+                .take(max_rows)
+            {
                 let mut r = selected(
                     format!("{:02}  {}", i + 1, display_name(item)),
                     Action::Jump(i),
@@ -3043,25 +3070,15 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
             "KEYBOARD SHORTCUTS"
         }
     };
-    let row_height = pixels(28);
-    let header = pixels(if menu == Menu::SubtitleFont { 70 } else { 34 });
-    let footer = pixels(match menu {
-        Menu::Playlist | Menu::Slideshow => 42,
-        Menu::Subtitles => 111,
-        _ => 8,
-    });
-    let available = match menu {
-        Menu::Context => v.h - 16 - header - footer,
-        menu if menu.is_slideshow() => {
-            v.h - bottom_height(v) - slideshow_anchor(v).y - 36 - header - footer
-        }
-        _ => v.h - bottom_height(v) - 48 - header - pixels(6) - footer,
+    let total_rows = if menu == Menu::Playlist {
+        v.media.playlist.len().max(1)
+    } else {
+        rows.len()
     };
-    let max_rows = (available / row_height).clamp(1, 12) as usize;
-    let max_scroll = rows.len().saturating_sub(max_rows);
+    let max_scroll = total_rows.saturating_sub(max_rows);
     let scroll = v.scroll.min(max_scroll);
     f.menu_scroll = Some((scroll, max_scroll));
-    let end = (scroll + max_rows).min(rows.len());
+    let end = (scroll + max_rows).min(total_rows);
     let height = (end - scroll) as i32 * row_height + header + footer;
     let (x, y) = match menu {
         Menu::Open => (OPEN_LEFT, 48),
@@ -3186,7 +3203,12 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
     let track_rows = matches!(menu, Menu::Audio | Menu::Subtitles);
     let row_inset = if track_rows { CONTROL_INSET } else { pixels(5) };
     let row_start = f.hits.len();
-    for (i, item) in rows.into_iter().skip(scroll).take(end - scroll).enumerate() {
+    for (i, item) in rows
+        .into_iter()
+        .skip(scroll - first_row)
+        .take(end - scroll)
+        .enumerate()
+    {
         let row_y = y + header - pixels(4) + i as i32 * row_height;
         let r = Rect::new(x + row_inset, row_y, width - 2 * row_inset, pixels(26));
         if let Some(stepper) = item.stepper {
@@ -3963,7 +3985,7 @@ mod tests {
         let mut editor = Editor::new(crate::engine::Snapshot {
             width: 2,
             height: 1,
-            bgra: vec![255; 8],
+            pixels: vec![255; 8],
         })
         .unwrap();
         editor.apply(Edit::Tool(Tool::Pencil)).unwrap();
