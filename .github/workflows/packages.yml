@@ -6,6 +6,10 @@ on:
       apple_silicon_retry_ref:
         description: Commit to rebuild on macOS 26 when the macOS 15 ARM runner is unavailable
         type: string
+      validation_only:
+        description: Build and test the installers without uploading release artifacts
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -48,6 +52,7 @@ jobs:
              python3 /coffee/tests/package-formats.py coffee
           '
       - uses: actions/upload-artifact@v6
+        if: ${{ !inputs.validation_only }}
         with:
           name: linux-${{ matrix.arch }}
           path: dist/*
@@ -74,7 +79,8 @@ jobs:
           mkdir -p staging dist
           version="$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)"
           cp target/release/coffee.exe staging/Coffee.exe
-          cp README.md LICENSE assets/LUCIDE-LICENSE packaging/PHOTO-CODEC-NOTICES.txt packaging/Apache-2.0.txt staging/
+          cp README.md LICENSE assets/LUCIDE-LICENSE packaging/PHOTO-CODEC-NOTICES.txt packaging/Apache-2.0.txt \
+            packaging/JPEG-XR-LICENSE.txt packaging/TRACKER-LICENSE.txt staging/
           /usr/bin/python3 packaging/windows-runtime.py "$MINGW_PREFIX" staging "dist/coffee-${version}-windows-x86_64-runtime-sources.zip"
       - shell: pwsh
         run: |
@@ -113,9 +119,10 @@ jobs:
             Get-Content smoke.log
             if ($Result.ExitCode -ne 0 -or -not (Select-String -Quiet -Path smoke.log -Pattern '64 × 48')) { exit 1 }
            }
-           python tests/package-formats.py "$SetupDir\Coffee.exe" --prores-raw
+          python tests/package-formats.py "$SetupDir\Coffee.exe" --prores-raw --apv
            if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v6
+        if: ${{ !inputs.validation_only }}
         with:
           name: windows-x86_64
           path: dist/*
@@ -170,7 +177,7 @@ jobs:
             output=$(installed/Coffee.app/Contents/MacOS/Coffee --smoke-test --preload "$file")
             printf '%s\n' "$output" | grep -F '64 × 48'
           done
-          python3 tests/package-formats.py installed/Coffee.app/Contents/MacOS/Coffee --prores-raw
+          python3 tests/package-formats.py installed/Coffee.app/Contents/MacOS/Coffee --prores-raw --apv
       - name: Verify macOS keyboard shortcuts
         run: |
           mpv="$(brew --prefix mpv)"
@@ -186,6 +193,7 @@ jobs:
           python3 tests/desktop-open.py \
             "$PWD/installed/Coffee.app/Contents/MacOS/Coffee" "$probe" "$mpv/lib/libmpv.2.dylib"
       - uses: actions/upload-artifact@v6
+        if: ${{ !inputs.validation_only }}
         with:
           name: macos-${{ matrix.arch }}
           path: dist/*

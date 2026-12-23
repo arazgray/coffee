@@ -1,8 +1,8 @@
-//! Render Standard MIDI to a temporary seekable WAV off the player thread.
+//! Render Standard MIDI and tracker audio to a seekable WAV off the player thread.
 use rustysynth::{MidiFile, MidiFileSequencer, SoundFont, Synthesizer, SynthesizerSettings};
 use std::{
-    env, fs,
-    io::{BufWriter, Read, Write},
+    env,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -40,17 +40,25 @@ pub struct Job {
 
 impl Job {
     pub fn start(path: PathBuf) -> Result<Self, String> {
+        let is_tracker = path.to_str().and_then(crate::tracker::local_path).is_some();
+        let format = if is_tracker { "tracker" } else { "MIDI" };
         let cancel = Arc::new(AtomicBool::new(false));
         let token = Arc::clone(&cancel);
         let (send, result) = mpsc::sync_channel(1);
         thread::Builder::new()
-            .name("coffee-midi".into())
+            .name("coffee-audio-render".into())
             .spawn(move || {
-                let result = std::panic::catch_unwind(|| render_file(&path, &token))
-                    .unwrap_or_else(|_| Err("Couldn’t synthesize this MIDI file.".into()));
+                let result = std::panic::catch_unwind(|| {
+                    if is_tracker {
+                        crate::tracker::render_file(&path, &token)
+                    } else {
+                        render_file(&path, &token)
+                    }
+                })
+                .unwrap_or_else(|_| Err(format!("Couldn’t render this {format} file.")));
                 let _ = send.send(result);
             })
-            .map_err(|error| format!("Couldn’t start MIDI playback: {error}"))?;
+            .map_err(|error| format!("Couldn’t start {format} playback: {error}"))?;
         Ok(Self { cancel, result })
     }
 
@@ -59,7 +67,7 @@ impl Job {
             Ok(result) => Some(result),
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => {
-                Some(Err("MIDI synthesis ended unexpectedly.".into()))
+                Some(Err("Audio rendering ended unexpectedly.".into()))
             }
         }
     }
@@ -71,29 +79,6 @@ impl Drop for Job {
     }
 }
 
-fn read_file(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > limit {
-        return Err(std::io::Error::other(
-            "not a regular file, or larger than the playback limit",
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(std::io::Error::other("larger than the playback limit"));
-    }
-    Ok(bytes)
-}
-
 fn sound_font() -> Result<Arc<SoundFont>, String> {
     static FONT: OnceLock<Result<Arc<SoundFont>, String>> = OnceLock::new();
     FONT.get_or_init(|| {
@@ -101,7 +86,7 @@ fn sound_font() -> Result<Arc<SoundFont>, String> {
         let bytes = custom
             .as_ref()
             .map(|path| {
-                read_file(Path::new(path), FONT_LIMIT)
+                crate::library::read_bounded(Path::new(path), FONT_LIMIT)
                     .map_err(|error| format!("Can’t open COFFEE_SOUNDFONT: {error}"))
             })
             .transpose()?;
@@ -113,7 +98,7 @@ fn sound_font() -> Result<Arc<SoundFont>, String> {
 }
 
 fn render_file(path: &Path, cancel: &AtomicBool) -> Rendered {
-    let bytes = read_file(path, MIDI_LIMIT)
+    let bytes = crate::library::read_bounded(path, MIDI_LIMIT)
         .map_err(|error| format!("Couldn’t read the MIDI file: {error}"))?;
     let midi = parse(&bytes, cancel)?;
     if cancel.load(Ordering::Relaxed) {
@@ -262,15 +247,7 @@ fn render(
     let mut sequencer = MidiFileSequencer::new(synth);
     sequencer.play(midi, false);
     let write_error = |error| format!("Couldn’t write synthesized MIDI audio: {error}");
-    let mut header = Vec::with_capacity(44);
-    header.extend(b"RIFF");
-    header.extend((length + 36).to_le_bytes());
-    header.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
-    header.extend(RATE.to_le_bytes());
-    header.extend((RATE * 4).to_le_bytes());
-    header.extend(b"\x04\0\x10\0data");
-    header.extend(length.to_le_bytes());
-    output.write_all(&header).map_err(write_error)?;
+    wav_header(&mut output, RATE, length).map_err(write_error)?;
     let (mut left, mut right) = (vec![0.0_f32; BLOCK], vec![0.0_f32; BLOCK]);
     let mut pcm = Vec::with_capacity(BLOCK * 4);
     let mut remaining = frames;
@@ -291,6 +268,18 @@ fn render(
         remaining -= count;
     }
     output.flush().map_err(write_error)
+}
+
+pub fn wav_header(mut output: impl Write, rate: u32, length: u32) -> std::io::Result<()> {
+    let mut header = Vec::with_capacity(44);
+    header.extend(b"RIFF");
+    header.extend((length + 36).to_le_bytes());
+    header.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+    header.extend(rate.to_le_bytes());
+    header.extend((rate * 4).to_le_bytes());
+    header.extend(b"\x04\0\x10\0data");
+    header.extend(length.to_le_bytes());
+    output.write_all(&header)
 }
 
 #[cfg(test)]

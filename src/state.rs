@@ -174,8 +174,8 @@ impl RenderMode {
     }
 }
 
-pub const RAW_EXTENSIONS: &str = "arw dng cr2 cr3 nef raf";
-pub const PHOTO_EXTENSIONS: &str = "jpg jpeg jfif jpe png apng webp gif avif bmp tif tiff tff psd svg jxl heic heif heics heifs qoi ico jp2 j2k j2c tga dds hdr exr pbm pgm ppm pam";
+pub const RAW_EXTENSIONS: &str = "arw dng cr2 cr3 nef raf rw2 orf pef";
+pub const PHOTO_EXTENSIONS: &str = "jpg jpeg jfif jpe png apng webp gif avif bmp tif tiff tff psd svg jxl jxr wdp hdp heic heif heics heifs qoi ico jp2 j2k j2c tga dds hdr exr pbm pgm ppm pam";
 
 pub fn image_path(path: &str) -> bool {
     let url = if is_stream(path) {

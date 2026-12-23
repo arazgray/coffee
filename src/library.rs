@@ -85,6 +85,29 @@ pub fn normalize(input: &str) -> Option<String> {
     Some(absolute.to_string_lossy().into_owned())
 }
 
+pub fn read_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err(std::io::Error::other(
+            "not a regular file, or larger than the input limit",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::other("larger than the input limit"));
+    }
+    Ok(bytes)
+}
+
 pub fn load(path: &Path) -> Result<Playlist, String> {
     let mut options = fs::OpenOptions::new();
     options.read(true);

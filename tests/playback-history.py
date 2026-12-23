@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -398,6 +399,88 @@ def check_photo_editor(player, root, preview):
     print("Verified photo zoom and pan in both modes, crop, rotate, flip, undo, top-bar Discard, and direct PNG export.")
 
 
+def check_motion_photos(player, root, clip):
+    motion = root / "Motion photos"
+    motion.mkdir()
+    base = motion / "Ordinary.jpg"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x96",
+                    "-frames:v", "1", "-threads", "1", str(base)], check=True)
+    short_clip = motion / "preview.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-i", clip, "-t", "1.5",
+                    "-c", "copy", "-movflags", "+faststart", str(short_clip)], check=True)
+    still, video = base.read_bytes(), short_clip.read_bytes()
+    xmp_id = b"http://ns.adobe.com/xap/1.0/\0"
+    camera = "http://ns.google.com/photos/1.0/camera/"
+
+    def tagged(xml):
+        xmp = xmp_id + xml.encode()
+        return still[:2] + b"\xff\xe1" + struct.pack(">H", len(xmp) + 2) + xmp + still[2:]
+
+    def pixel(length, extra=0):
+        return tagged(f"""<x xmlns:g="{camera}" xmlns:c="http://ns.google.com/photos/1.0/container/"
+            xmlns:i="http://ns.google.com/photos/1.0/container/item/" g:MotionPhoto="1">
+            <c:Directory><c:Item i:Mime="image/jpeg" i:Semantic="Primary"/>
+            <c:Item i:Mime="video/mp4" i:Semantic="MotionPhoto" i:Length="{length}"/>
+            <c:Item i:Mime="image/jpeg" i:Semantic="GainMap" i:Length="{extra}"/>
+            </c:Directory></x>""")
+
+    def atom(kind, data):
+        return struct.pack(">I4s", len(data) + 8, kind) + data
+
+    fixture = Path(__file__).with_name("fixtures") / "grid.heic"
+    material = {
+        "Pixel.jpg": pixel(len(video), 4) + video + b"tail",
+        "Older Pixel.jpg": tagged(f'<x xmlns:g="{camera}" g:MicroVideo="1" '
+                                  f'g:MicroVideoOffset="{len(video)}"/>') + video,
+        "HEIC motion.heic": fixture.read_bytes() + atom(b"mpvd", video),
+        "iPhone.heic": fixture.read_bytes(),
+        "Broken.jpg": pixel(len(video) * 2) + video,
+    }
+    block = struct.pack("<HHI", 0, 0x0A30, 16) + b"MotionPhoto_Data" + video
+    directory = b"SEFH" + struct.pack("<IIHHII", 101, 1, 0, 0x0A30, len(block), len(block))
+    material["Samsung.jpg"] = (tagged(f'<x xmlns:g="{camera}" g:MotionPhoto="1"/>')
+                               + block + directory + struct.pack("<I4s", len(directory), b"SEFT"))
+    for name, data in material.items():
+        (motion / name).write_bytes(data)
+    iphone_clip = motion / "iPhone.MOV"
+    iphone_clip.write_bytes(video)
+
+    def badge_in_place(app):
+        badge = app.label("LIVE")
+        dims = app.get("osd-dimensions")
+        lines = app.ass().splitlines()
+        if not (badge and dims and lines and dims["w"] > 0):
+            return None
+        width, height = map(int, lines[0].split())
+        left = max(0, dims["ml"]) * width / dims["w"]
+        top = max(0, dims["mt"]) * height / dims["h"]
+        x, y = map(int, badge.groups())
+        return badge if left <= x <= left + 110 and max(43, top) < y <= max(43, top) + 45 else None
+
+    for name in ("Pixel.jpg", "Older Pixel.jpg", "Samsung.jpg", "HEIC motion.heic", "iPhone.heic"):
+        photo = motion / name
+        with player(photo, wait_for_media=False) as app:
+            wait(lambda: app.label("Edit"), f"{name}: still didn't load")
+            wait(lambda: badge_in_place(app), f"{name}: Live isn't at the top-left of the photo")
+            count = app.get("playlist-count")
+            app.click("LIVE")
+            def playing():
+                playing_path = app.get("path") or ""
+                expected = playing_path == str(iphone_clip) if name == "iPhone.heic" else playing_path.startswith("coffee-ram://motion/")
+                return expected and app.label("Stop") and app.get("video-params")
+            wait(playing, f"{name}: motion clip didn't play")
+            if name == "Pixel.jpg":
+                app.click("Stop")
+            wait(lambda: app.get("path") == str(photo) and app.get("playlist-count") == count,
+                 f"{name}: clip didn't return to the still and leave the queue")
+        assert photo.read_bytes() == material[name], f"{name}: original changed"
+    for photo in (base, motion / "Broken.jpg"):
+        with player(photo, wait_for_media=False) as app:
+            wait(lambda: app.label("Edit"), "ordinary still didn't open")
+            assert not app.label("LIVE"), "invalid metadata displayed a Live button"
+    print("Verified top-left Live controls, Pixel, legacy Pixel, Samsung, HEIC Motion Photos, and iPhone sidecars.")
+
+
 def check_video_crop(player, root, preview):
     source, output = root / "Crop source.mp4", root / "Video crop.mp4"
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=318x178:r=12:d=2",
@@ -539,6 +622,7 @@ def main(executable, probe):
         try:
             check_repeat(player, a, root)
             check_photo_editor(player, root, preview)
+            check_motion_photos(player, root, a)
             check_video_crop(player, root, preview)
             if os.environ.get("COFFEE_TEST_FEATURES_ONLY") == "1":
                 return

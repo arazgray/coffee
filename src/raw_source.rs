@@ -2,14 +2,12 @@
 use std::{
     ffi::{CStr, c_char, c_int, c_uint, c_void},
     io::{BufWriter, Write},
-    path::{Path, PathBuf},
+    path::Path,
     ptr, slice,
     sync::{
-        Arc, Mutex,
+        Mutex,
         atomic::{AtomicBool, Ordering::Relaxed},
-        mpsc::{self, Receiver},
     },
-    thread,
 };
 use tempfile::NamedTempFile;
 
@@ -34,42 +32,6 @@ pub fn local(path: &Path) -> bool {
 pub struct Output {
     pub file: NamedTempFile,
     pub mode: &'static str,
-}
-
-pub struct Job {
-    cancelled: Arc<AtomicBool>,
-    result: Receiver<Result<Output, String>>,
-}
-
-impl Job {
-    pub fn start(path: PathBuf) -> Result<Self, String> {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let stop = cancelled.clone();
-        let (send, result) = mpsc::channel();
-        thread::Builder::new()
-            .name("coffee-raw".into())
-            .spawn(move || {
-                let _ = send.send(develop(&path, &stop));
-            })
-            .map_err(|e| format!("Could not start the RAW decoder: {e}"))?;
-        Ok(Self { cancelled, result })
-    }
-
-    pub fn take_result(&self) -> Option<Result<Output, String>> {
-        match self.result.try_recv() {
-            Ok(result) => Some(result),
-            Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                Some(Err("RAW decoder stopped unexpectedly.".into()))
-            }
-        }
-    }
-}
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        self.cancelled.store(true, Relaxed);
-    }
 }
 
 type Handle = *mut c_void;
@@ -104,7 +66,7 @@ unsafe extern "C" fn progress(data: Handle, _: c_int, _: c_int, _: c_int) -> c_i
     unsafe { i32::from((*data.cast::<AtomicBool>()).load(Relaxed)) }
 }
 
-fn develop(path: &Path, stop: &AtomicBool) -> Result<Output, String> {
+pub fn develop(path: &Path, stop: &AtomicBool) -> Result<Output, String> {
     // A rapid album scan must not start multiple large demosaics at once.
     let _slot = DECODER.lock().map_err(|_| "RAW decoder unavailable.")?;
     let active = || {

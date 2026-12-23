@@ -2,7 +2,7 @@ Name: coffee-media-player
 Version: %{coffee_version}
 Release: 1
 Summary: Coffee native media player
-License: MIT AND ISC AND Apache-2.0
+License: MIT AND ISC AND Apache-2.0 AND BSD-2-Clause
 URL: https://github.com/arazgray/coffee
 Requires: mpv-libs >= 0.41
 Requires: xdg-utils
@@ -21,6 +21,8 @@ install -Dm644 "$COFFEE_PROJECT/LICENSE" "%{buildroot}%{_licensedir}/coffee-medi
 install -Dm644 "$COFFEE_PROJECT/assets/LUCIDE-LICENSE" "%{buildroot}%{_licensedir}/coffee-media-player/LUCIDE-LICENSE"
 install -Dm644 "$COFFEE_PROJECT/packaging/PHOTO-CODEC-NOTICES.txt" "%{buildroot}%{_licensedir}/coffee-media-player/PHOTO-CODEC-NOTICES.txt"
 install -Dm644 "$COFFEE_PROJECT/packaging/Apache-2.0.txt" "%{buildroot}%{_licensedir}/coffee-media-player/Apache-2.0.txt"
+install -Dm644 "$COFFEE_PROJECT/packaging/JPEG-XR-LICENSE.txt" "%{buildroot}%{_licensedir}/coffee-media-player/JPEG-XR-LICENSE.txt"
+install -Dm644 "$COFFEE_PROJECT/packaging/TRACKER-LICENSE.txt" "%{buildroot}%{_licensedir}/coffee-media-player/TRACKER-LICENSE.txt"
 
 %files
 %{_bindir}/coffee

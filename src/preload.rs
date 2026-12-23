@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::{CStr, c_char, c_int, c_void},
     fs::{self, File, Metadata},
-    io::Read,
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     ptr,
     sync::{Arc, Condvar, Mutex},
@@ -21,7 +21,7 @@ pub struct Asset {
     bytes: Vec<u8>,
     stamp: (u64, Option<SystemTime>),
     extension: String,
-    pub animated_webp: bool,
+    pub prepared_animation: bool,
 }
 
 impl Asset {
@@ -74,7 +74,7 @@ impl Asset {
         Some(Self {
             bytes,
             stamp,
-            animated_webp: preview.is_some() && extension == "apng",
+            prepared_animation: preview.is_some() && extension == "apng",
             extension,
         })
     }
@@ -300,6 +300,7 @@ pub struct StreamInfo {
 #[derive(Default)]
 pub struct StreamSlot {
     stream: Mutex<(u64, Option<(String, Arc<Asset>)>)>,
+    motion: Mutex<(u64, Option<(String, crate::motion_photo::Clip)>)>,
 }
 
 impl StreamSlot {
@@ -316,11 +317,62 @@ impl StreamSlot {
     pub fn clear(&self) {
         self.stream.lock().unwrap().1 = None;
     }
+
+    pub fn stage_motion(&self, clip: crate::motion_photo::Clip) -> String {
+        let mut slot = self.motion.lock().unwrap();
+        slot.0 = slot.0.wrapping_add(1);
+        let uri = format!("coffee-ram://motion/{}/motion.mp4", slot.0);
+        slot.1 = Some((uri.clone(), clip));
+        uri
+    }
+
+    pub fn clear_motion(&self) {
+        self.motion.lock().unwrap().1 = None;
+    }
 }
 
 struct Cursor {
-    asset: Arc<Asset>,
-    pos: usize,
+    source: Source,
+    size: u64,
+    pos: u64,
+}
+
+enum Source {
+    Memory(Arc<Asset>),
+    File {
+        file: File,
+        start: u64,
+        buffer: Box<[u8]>,
+    },
+}
+
+impl Cursor {
+    fn new(slot: &StreamSlot, uri: &[u8]) -> Option<Self> {
+        if uri.starts_with(b"coffee-ram://motion/") {
+            let clip = {
+                let slot = slot.motion.lock().ok()?;
+                let (expected, clip) = slot.1.as_ref()?;
+                (expected.as_bytes() == uri).then(|| clip.clone())?
+            };
+            let (file, range) = clip.open()?;
+            return Some(Self {
+                source: Source::File {
+                    file,
+                    start: range.start,
+                    buffer: vec![0; 64 * 1024].into_boxed_slice(),
+                },
+                size: range.end - range.start,
+                pos: 0,
+            });
+        }
+        let slot = slot.stream.lock().ok()?;
+        let (expected, asset) = slot.1.as_ref()?;
+        (expected.as_bytes() == uri).then(|| Self {
+            source: Source::Memory(Arc::clone(asset)),
+            size: asset.bytes.len() as u64,
+            pos: 0,
+        })
+    }
 }
 
 /// libmpv keeps `user` until `mpv_terminate_destroy` has finished. Only one
@@ -328,13 +380,10 @@ struct Cursor {
 pub unsafe extern "C" fn open(user: Cookie, uri: *mut c_char, info: *mut StreamInfo) -> c_int {
     let slot = unsafe { &*user.cast::<StreamSlot>() };
     let uri = unsafe { CStr::from_ptr(uri) }.to_bytes();
-    let Some(asset) = slot.stream.lock().ok().and_then(|slot| {
-        let (expected, asset) = slot.1.as_ref()?;
-        (expected.as_bytes() == uri).then(|| Arc::clone(asset))
-    }) else {
+    let Some(cursor) = Cursor::new(slot, uri) else {
         return -13; // MPV_ERROR_LOADING_FAILED
     };
-    let cursor = Box::new(Cursor { asset, pos: 0 });
+    let cursor = Box::new(cursor);
     unsafe {
         info.write(StreamInfo {
             cookie: Box::into_raw(cursor).cast(),
@@ -350,34 +399,52 @@ pub unsafe extern "C" fn open(user: Cookie, uri: *mut c_char, info: *mut StreamI
 
 unsafe extern "C" fn read(cookie: Cookie, buf: *mut c_char, count: u64) -> i64 {
     let cursor = unsafe { &mut *cookie.cast::<Cursor>() };
-    let count =
-        (cursor.asset.bytes.len() - cursor.pos).min(usize::try_from(count).unwrap_or(usize::MAX));
-    if count > 0 {
-        unsafe {
-            ptr::copy_nonoverlapping(
-                cursor.asset.bytes.as_ptr().add(cursor.pos),
-                buf.cast(),
-                count,
-            )
-        };
-        cursor.pos += count;
+    let count = (cursor.size - cursor.pos).min(count).min(READ_CHUNK) as usize;
+    if count == 0 {
+        return 0;
     }
-    count as i64
+    let read = match &mut cursor.source {
+        Source::Memory(asset) => {
+            let start = cursor.pos as usize;
+            unsafe {
+                ptr::copy_nonoverlapping(asset.bytes.as_ptr().add(start), buf.cast(), count);
+            }
+            count
+        }
+        Source::File { file, buffer, .. } => {
+            let count = count.min(buffer.len());
+            match file.read(&mut buffer[..count]) {
+                Ok(n) => {
+                    unsafe { ptr::copy_nonoverlapping(buffer.as_ptr(), buf.cast(), n) };
+                    n
+                }
+                Err(_) => return -1,
+            }
+        }
+    };
+    cursor.pos += read as u64;
+    read as i64
 }
 
 unsafe extern "C" fn seek(cookie: Cookie, offset: i64) -> i64 {
     let cursor = unsafe { &mut *cookie.cast::<Cursor>() };
-    match usize::try_from(offset) {
-        Ok(pos) if pos <= cursor.asset.bytes.len() => {
-            cursor.pos = pos;
-            offset
-        }
-        _ => -20, // MPV_ERROR_GENERIC
+    let Ok(pos) = u64::try_from(offset) else {
+        return -20;
+    };
+    if pos > cursor.size {
+        return -20; // MPV_ERROR_GENERIC
     }
+    if let Source::File { file, start, .. } = &mut cursor.source
+        && file.seek(SeekFrom::Start(*start + pos)).is_err()
+    {
+        return -20;
+    }
+    cursor.pos = pos;
+    offset
 }
 
 unsafe extern "C" fn size(cookie: Cookie) -> i64 {
-    unsafe { &*cookie.cast::<Cursor>() }.asset.bytes.len() as i64
+    unsafe { &*cookie.cast::<Cursor>() }.size as i64
 }
 
 unsafe extern "C" fn close(cookie: Cookie) {
@@ -406,7 +473,7 @@ mod tests {
             bytes: vec![10, 20, 30, 40],
             stamp: (4, None),
             extension: "mov".to_owned(),
-            animated_webp: false,
+            prepared_animation: false,
         });
         let slot = StreamSlot::default();
         let uri = std::ffi::CString::new(slot.stage(asset)).unwrap();

@@ -8,7 +8,8 @@ trap 'rm -rf -- "$work"' EXIT
 app="$work/Coffee.app/Contents"
 mkdir -p dist "$app/MacOS" "$app/Resources" "$work/Coffee.iconset"
 install -m755 target/release/coffee "$app/MacOS/Coffee"
-cp LICENSE assets/LUCIDE-LICENSE packaging/PHOTO-CODEC-NOTICES.txt packaging/Apache-2.0.txt "$app/Resources/"
+cp LICENSE assets/LUCIDE-LICENSE packaging/PHOTO-CODEC-NOTICES.txt packaging/Apache-2.0.txt \
+    packaging/JPEG-XR-LICENSE.txt packaging/TRACKER-LICENSE.txt "$app/Resources/"
 for size in 16 32 128 256 512; do
     sips -z "$size" "$size" assets/icon.png --out "$work/Coffee.iconset/icon_${size}x${size}.png" >/dev/null
     double="$((size * 2))"

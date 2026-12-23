@@ -715,6 +715,7 @@ pub struct View<'a> {
     pub photo_position: Option<(usize, usize)>,
     pub live_available: bool,
     pub live_playing: bool,
+    pub photo_origin: (i32, i32),
     pub prepare: Option<PrepareView<'a>>,
     pub timeline: Option<TimelineView>,
     pub caption: Option<&'a str>,
@@ -866,6 +867,7 @@ pub fn draw(mut v: View<'_>) -> Frame {
     let mut f = Frame::new(Layout::new(v.w, v.h, v.backing_scale));
     (v.w, v.h) = f.resolution();
     v.mouse = floor(f.layout.logical_point(v.mouse));
+    v.photo_origin = floor(f.layout.logical_point(v.photo_origin));
     v.context_anchor = v
         .context_anchor
         .map(|point| floor(f.layout.logical_point(point)));
@@ -1044,6 +1046,9 @@ pub fn draw(mut v: View<'_>) -> Frame {
     if v.controls_opacity > 0 {
         f.opacity = v.controls_opacity;
         f.interactive = v.controls_interactive;
+        if v.opening.is_none() && v.failure.is_none() && (v.live_available || v.live_playing) {
+            live_badge(&mut f, v, bar.height);
+        }
         bottom(&mut f, v);
         if let Some(timeline) = v.timeline {
             timeline_preview(&mut f, timeline, v.chapters);
@@ -1122,6 +1127,32 @@ pub fn draw(mut v: View<'_>) -> Frame {
     }
     f.focus_ring(v.focus);
     f
+}
+
+fn live_badge(f: &mut Frame, v: View<'_>, top_height: i32) {
+    let (left, top) = v.photo_origin;
+    let (width, height) = (pixels(78), pixels(30));
+    let x = (left.max(0) + pixels(8)).min(v.w - width - pixels(8));
+    let y = (top.max(top_height) + pixels(8))
+        .min((v.h - bottom_height(v) - height - pixels(4)).max(top_height));
+    let rect = Rect::new(x, y, width, height);
+    f.panel_style = true;
+    f.labeled_button(
+        rect,
+        if v.live_playing { "Stop" } else { "LIVE" },
+        (
+            Some(if v.live_playing {
+                "Square"
+            } else {
+                "LivePhoto"
+            }),
+            None,
+        ),
+        v,
+        (v.live_playing, true),
+        Action::LivePhoto,
+    );
+    f.panel_style = false;
 }
 
 fn home_history(f: &mut Frame, v: View<'_>, y: i32) {
@@ -1916,7 +1947,6 @@ fn resize_grips(f: &mut Frame, w: i32, h: i32) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TopAction {
     Edit,
-    Live,
     Slideshow,
     Prepare,
     Resume,
@@ -1927,7 +1957,6 @@ impl TopAction {
     fn width(self) -> i32 {
         match self {
             Self::Edit => 74,
-            Self::Live => 82,
             Self::Slideshow => 137,
             Self::Prepare => 148,
             Self::Resume => 160,
@@ -1939,17 +1968,6 @@ impl TopAction {
         let resume_label;
         let (label, icon, chevron, active, action) = match self {
             Self::Edit => ("Edit", Some("Pencil"), false, false, Action::EditPhoto),
-            Self::Live => (
-                if v.live_playing { "Stop" } else { "LIVE" },
-                Some(if v.live_playing {
-                    "Square"
-                } else {
-                    "LivePhoto"
-                }),
-                false,
-                v.live_playing,
-                Action::LivePhoto,
-            ),
             Self::Slideshow => (
                 if v.slideshow_playing {
                     "Stop slideshow"
@@ -2037,18 +2055,14 @@ impl TopBar {
             v.resume.is_some() && v.opening.is_none() && v.menu.is_none() && v.stream.is_none();
         let prepare = v.prepare.is_some_and(|p| p.suggested);
         let actions = if v.slideshow_playing {
-            [
-                v.live_playing.then_some(TopAction::Live),
-                Some(TopAction::Slideshow),
-                None,
-            ]
+            [Some(TopAction::Slideshow), None, None]
         } else if v.live_playing {
-            [Some(TopAction::Live), None, None]
+            [None; 3]
         } else if v.media.kind == Kind::Image {
             [
                 v.opening.is_none().then_some(TopAction::Edit),
-                v.live_available.then_some(TopAction::Live),
                 v.photo_position.is_some().then_some(TopAction::Slideshow),
+                None,
             ]
         } else {
             [
@@ -3745,6 +3759,42 @@ mod tests {
     }
 
     #[test]
+    fn live_button_tracks_the_visible_photo_corner_outside_the_toolbar() {
+        let media = Media {
+            kind: Kind::Image,
+            ..Default::default()
+        };
+        let mut v = video(&media);
+        v.live_available = true;
+        v.photo_origin = (176, 118);
+        for backing_scale in [1.0, 2.0] {
+            v.backing_scale = backing_scale;
+            let frame = draw(v);
+            let (w, h) = frame.resolution();
+            let bar = TopBar::new(View { w, h, ..v });
+            let (button, _) = frame
+                .hits
+                .iter()
+                .find(|(_, action)| *action == Action::LivePhoto)
+                .unwrap();
+            let (left, top) = floor(frame.layout.logical_point(v.photo_origin));
+            assert_eq!(button.x, left + pixels(8));
+            assert_eq!(button.y, top.max(bar.height) + pixels(8));
+            assert_eq!(
+                frame.at(frame.layout.physical_point((button.x + 5, button.y + 5))),
+                Action::LivePhoto
+            );
+        }
+        v.live_available = false;
+        assert!(
+            !draw(v)
+                .hits
+                .iter()
+                .any(|(_, action)| *action == Action::LivePhoto)
+        );
+    }
+
+    #[test]
     fn media_actions_stay_inside_the_top_bar_without_overlapping() {
         for kind in [Kind::Image, Kind::Video] {
             let media = Media {
@@ -3778,14 +3828,16 @@ mod tests {
                     let frame = draw(v);
                     let (w, h) = frame.resolution();
                     let bar = TopBar::new(View { w, h, ..v });
-                    assert_eq!(bar.actions.iter().flatten().count(), 3);
+                    assert_eq!(
+                        bar.actions.iter().flatten().count(),
+                        if kind == Kind::Image { 2 } else { 3 }
+                    );
                     if width == 1100 {
                         assert_eq!(bar.height, TOP_HEIGHT);
                     }
                     for &(action, rect) in bar.actions.iter().flatten() {
                         let expected = match action {
                             TopAction::Edit => Action::EditPhoto,
-                            TopAction::Live => Action::LivePhoto,
                             TopAction::Slideshow => Action::Menu(Menu::Slideshow),
                             TopAction::Prepare => Action::Menu(Menu::Prepare),
                             TopAction::Resume => Action::Resume(72.0),
@@ -3890,6 +3942,7 @@ mod tests {
             photo_position: None,
             live_available: false,
             live_playing: false,
+            photo_origin: (0, 0),
             prepare: None,
             timeline: None,
             caption: None,

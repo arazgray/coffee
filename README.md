@@ -63,7 +63,7 @@ Linux `.deb` and `.rpm` installs use the system package manager and may ask for 
 - Hover over the seek bar to see the timestamp and a thumbnail. For media with embedded chapters, the timeline marks chapter starts and the preview includes the chapter title. Press **J** or choose **Chapters** to jump directly. Hovering does not seek. Thumbnails use FFmpeg; seekable streams or unavailable frames show the timestamp without a thumbnail.
 - With the player focused, use **Space** or **K** to play or pause, the **arrow keys** to seek or adjust volume, and **F** or **Enter** for fullscreen. Press **P** for playback settings. **Tab** and **Shift+Tab** focus controls, **↑/↓** choose menu items, and **Enter** activates the focused action. Compact windows keep the main controls visible and put extra actions under **More**. On macOS, **Command+O** opens files.
 - Open a photo to browse nearby images with **Previous** and **Next**. Coffee reads ahead across five photos on each side and their Live clips, starting with the nearest photos in the direction you’re browsing. The RAM cache is bounded at 256 MiB (128 MiB per file); uncached files still open normally.
-- A same-named `.MOV` companion adds a **Live** badge. Click it to play the clip and automatically return to the still without adding a playlist item. Live Photo transitions blend directly into the next frame over 150 ms.
+- The **Live** button sits on the photo’s top-left corner. It plays an iPhone Live Photo’s same-named `.MOV` or the video embedded in an Android Motion Photo, then returns to the still. The clip doesn’t stay in the playlist.
 - In Photo mode, open **Slideshow** to choose **Fade**, **Slide**, or **None** and set **Time per photo** (1, 2, 3, 5, 10, 15, 30, or 60 seconds). Coffee remembers both settings; the defaults are Fade and 5 seconds. Add music if you like, then choose **Play** to loop through the folder in fullscreen. Move the mouse to show the controls, or press **Esc** to stop.
 - Scroll over a photo to zoom around the pointer. Drag with the hand cursor to pan; in the editor, turn off the crop or pencil tool first. **Fit**, **Fill**, and **100%** reset wheel zoom in the viewer. The selected preset carries over to the next photo.
 - Press **Ctrl+C** (**Command+C** on macOS) to copy the photo or its edited version. In **Edit**, crop, draw with the pencil, rotate, or flip. **Save copy** writes `name-edited.ext` beside the original without asking where to save. Coffee uses a new numbered name if a copy already exists, or PNG if the source format can’t be exported. **Discard** and its confirmation are next to **Save copy** in the top bar. Editing or copying an animated image captures the current frame.
@@ -97,26 +97,32 @@ Coffee uses the demuxers and decoders in its installed libmpv/FFmpeg build. The 
 | MPEG transport streams / AVCHD | `.ts`, `.m2t`, `.m2ts`, `.mts` |
 | Windows Media / ASF and Flash Video | `.wmv`, `.asf`, `.flv`, `.f4v` |
 | Broadcast and legacy formats | `.mxf`, `.dv`, `.rm`, `.rmvb`, `.nut` |
-| Elementary streams and test formats | `.h264`, `.h265`, `.hevc`, `.h266`, `.vvc`, `.ivf`, `.y4m` |
+| Elementary streams and test formats | `.h264`, `.h265`, `.hevc`, `.h266`, `.vvc`, `.ivf`, `.y4m`, `.apv` |
 
 **Video codecs:** H.264/AVC, H.265/HEVC, AV1, VP9, VP8, VP6, MPEG-1 Video, MPEG-2 Video, MPEG-4 Part 2 (including DivX/Xvid), H.261, H.263, Theora, VC-1, WMV7/8/9, Sorenson, RealVideo, Motion JPEG, DV, Apple ProRes, DNxHD/DNxHR, FFV1, CineForm, HuffYUV, UT Video, Hap, and raw/uncompressed video.
 
 Coffee’s package tests decode **H.266/VVC** and, where libmpv uses FFmpeg 8.1 or newer, **Apple ProRes RAW**. Ubuntu 26.04’s stock FFmpeg supports VVC but not ProRes RAW. Raw elementary streams may not carry reliable timestamps. **Blackmagic RAW** (`.braw`) is not supported by the stock runtime; use Blackmagic RAW Player or export a proxy from DaVinci Resolve.
+
+The package tests also decode **Dolby Vision** profiles 5 and 8.1 in MP4 and check that the decoded frames retain PQ. Output depends on libmpv, the renderer and display. **Advanced Professional Video** (`.apv`) uses FFmpeg’s APV decoder where available.
 
 **Streams:** HLS (`.m3u8`), MPEG-DASH (`.mpd`), and direct HTTP(S) media; RTSP/RTSPS camera URLs; and raw `rtp://` or `udp://` unicast and multicast. Examples: `rtsp://camera.local/live` and `udp://239.10.10.10:1234`. VLC-style `udp://@239.10.10.10:1234` also works. Use **Open Files** for a local `.sdp` session description when the RTP payload needs codec or channel details.
 
 ### Photos
 
 - **JPEG** `.jpg`, `.jpeg`, `.jfif`, `.jpe`; **PNG/APNG** `.png`, `.apng`; **GIF** `.gif`; **WebP** `.webp` (lossy, lossless, transparency, and animation).
-- **AVIF** `.avif`; **HEIC/HEIF** `.heic`, `.heif`, `.heics`, `.heifs`; **JPEG XL** `.jxl`; **JPEG 2000** `.jp2`, `.j2k`, `.j2c`; **QOI** `.qoi`.
+- **AVIF** `.avif`; **HEIC/HEIF** `.heic`, `.heif`, `.heics`, `.heifs`; **JPEG XL** `.jxl` (still and animated); **JPEG XR** `.jxr`, `.wdp`, `.hdp`; **JPEG 2000** `.jp2`, `.j2k`, `.j2c`; **QOI** `.qoi`.
 - **TIFF** `.tif`, `.tiff` (also `.tff` if it contains TIFF data); **Photoshop** `.psd` (saved composite); **SVG** `.svg` (local static preview); **BMP** `.bmp`; **ICO** `.ico`; **Targa** `.tga`; **DDS** `.dds`; **Radiance HDR** `.hdr`; **OpenEXR** `.exr`; **Netpbm** `.pbm`, `.pgm`, `.ppm`, `.pam`.
-- **Camera RAW** `.arw`, `.dng` (including iPhone ProRAW), `.cr2`, `.cr3`, `.nef`, and `.raf`. Coffee develops the full sensor image locally with LibRaw 0.21 or newer. If full decoding fails and the file has a usable embedded preview, Coffee shows it and labels it in **Info**. Camera and compression support depends on LibRaw. On Linux, install your distribution’s `libraw` runtime if it is missing.
+- **Camera RAW**: Sony `.arw`, `.dng` (including iPhone ProRAW), Canon `.cr2` and `.cr3`, Nikon `.nef`, Fujifilm `.raf`, Panasonic `.rw2`, OM System/Olympus `.orf`, and Pentax `.pef`. Coffee develops the sensor image locally with LibRaw 0.21 or newer. Press **I** to see whether you’re viewing the full decode or an embedded preview. Camera and compression support depends on LibRaw. On Linux, install your distribution’s `libraw` runtime if it is missing.
 
 Coffee renders local SVGs without an external decoder. Animations, scripts, and externally linked assets are not loaded.
 
 Full-resolution tiled HEIC/HEIF (common on iPhones) uses libheif with an HEVC decoder. The Debian package recommends `libheif-plugin-libde265`; Fedora users may need `libheif-freeworld` from RPM Fusion. Local animated WebP works on older FFmpeg builds too. Experimental WebP v2 is not supported.
 
 Coffee reconstructs HDR highlights from local **Ultra HDR JPEGs** and **ISO 21496-1 `tmap` HEIC/HEIF** stills with a supported SDR base. It sends a PQ image to mpv for HDR output or SDR tone mapping. Other gain-map variants, including older Apple proprietary gain maps, may display the SDR base. The photo editor and clipboard do not preserve RAW data or HDR gain maps.
+
+Android **Motion Photos** are read from the original local file. Coffee supports Pixel’s JPEG directory and legacy video offset, Samsung’s JPEG motion trailer, and the `mpvd` video box in HEIC/AVIF. Apple Live Photos use the still and its matching `.MOV` sidecar. Coffee leaves both the photo and the clip unchanged.
+
+Local JPEG XL doesn’t require FFmpeg’s optional decoder. The built-in JPEG XR decoder covers common RGB and grayscale files and floating-point scRGB images; it does not support JPEG XR transparency or CMYK.
 
 ### Music
 
@@ -128,6 +134,9 @@ Coffee reconstructs HDR highlights from local **Ultra HDR JPEGs** and **ISO 2149
 | Lossless audio (FLAC, Monkey’s Audio, WavPack, True Audio) | `.flac`, `.ape`, `.wv`, `.tta` |
 | PCM and other audio in WAV, AIFF, CAF and AU | `.wav`, `.wave`, `.aif`, `.aiff`, `.aifc`, `.caf`, `.au` |
 | Vorbis and Opus | `.ogg`, `.oga`, `.opus` (also `.webm`, `.mka`) |
+| Speex, Musepack and TAK | `.spx`, `.mpc`, `.tak` |
+| Direct Stream Digital (DSD) | `.dsf`, `.dff` (decoded for normal audio output) |
+| Tracker modules | `.mod`, `.xm`, `.s3m`, `.it` (local files) |
 | Windows Media Audio | `.wma`, `.asf` |
 | Dolby Digital / Digital Plus, DTS, and AMR | `.ac3`, `.eac3`, `.dts`, `.amr` |
 | Matroska Audio | `.mka` |

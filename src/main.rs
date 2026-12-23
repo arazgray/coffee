@@ -3,6 +3,7 @@
 mod branding;
 mod crop;
 mod engine;
+mod extended_photo;
 mod fonts;
 mod gpu;
 mod hdr_photo;
@@ -12,6 +13,7 @@ mod image_source;
 mod launch;
 mod library;
 mod midi;
+mod motion_photo;
 mod photo_edit;
 mod photo_transition;
 mod photos;
@@ -25,6 +27,7 @@ mod slideshow;
 mod state;
 mod subtitles;
 mod tone_mapping;
+mod tracker;
 mod ui;
 mod updates;
 mod video_crop;
@@ -101,6 +104,7 @@ struct Timings {
     seekable: bool,
     resume_supported: bool,
     dimensions: (i32, i32),
+    photo_origin: (i32, i32),
     backing_scale: f64,
     pan_bounds: PanBounds,
     mouse: Option<(i32, i32)>,
@@ -146,6 +150,10 @@ impl Timings {
                 && duration > 0.0
                 && get("partially-seekable").as_bool() != Some(true),
             dimensions: size,
+            photo_origin: (
+                dimensions["ml"].as_i64().unwrap_or_default() as i32,
+                dimensions["mt"].as_i64().unwrap_or_default() as i32,
+            ),
             // Cocoa reports the video surface and pointer in backing pixels.
             #[cfg(target_os = "macos")]
             backing_scale: get("display-hidpi-scale")
@@ -166,6 +174,7 @@ impl Timings {
 struct LivePreview {
     photo_id: i64,
     clip_id: i64,
+    title: String,
 }
 
 const SLIDE_CONTROLS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -448,6 +457,7 @@ struct App {
     photos: Option<PhotoFolder>,
     photo_direction: i32,
     live: Option<LivePreview>,
+    motion_clip: Option<motion_photo::Clip>,
     stream: Option<StreamInput>,
     history: History,
     watch: Option<Watch>,
@@ -859,6 +869,11 @@ impl App {
             return;
         }
         let mut media = Media::read_metadata(&self.mpv);
+        if let Some(live) = &self.live
+            && self.active_file == Some(live.clip_id)
+        {
+            media.title.clone_from(&live.title);
+        }
         if refresh_queue {
             media.read_queue(&self.mpv);
         } else {
@@ -969,11 +984,13 @@ impl App {
     }
 
     fn prepare_photos(&mut self) {
+        self.motion_clip = None;
         if self.media.kind != Kind::Image {
             self.photos = None;
             self.mpv.preload(Vec::new());
             return;
         }
+        self.motion_clip = motion_photo::Clip::find(Path::new(&self.media.path));
         if self
             .photos
             .as_mut()
@@ -1616,36 +1633,55 @@ impl App {
             self.finish_live(true);
             return Ok(());
         }
-        let clip = self
-            .photos
-            .as_ref()
-            .and_then(PhotoFolder::live_clip)
-            .filter(|_| self.media.kind == Kind::Image && self.photo_switch.is_none())
-            .ok_or("No Live Photo clip")?;
+        if self.media.kind != Kind::Image || self.photo_switch.is_some() {
+            return Err("No Live Photo clip".into());
+        }
         let queue = QueueSnapshot::read(&self.mpv);
         let photo_id = queue.current.ok_or("No active photo")?;
+        let clip = if let Some(clip) = self.embedded_motion() {
+            self.mpv.stage_motion(clip.clone())
+        } else {
+            self.photos
+                .as_ref()
+                .and_then(PhotoFolder::live_clip)
+                .ok_or("No Live Photo clip")?
+                .to_string_lossy()
+                .into_owned()
+        };
         let index = queue.ids.len();
         // Retain the clip's final frame for the return blend. A Live Photo
         // preview plays once, regardless of the player's repeat mode.
-        self.mpv.command(&[
+        if let Err(error) = self.mpv.command(&[
             "loadfile",
-            &clip.to_string_lossy(),
+            &clip,
             "append",
             "-1",
             "keep-open=always,loop-file=no,loop-playlist=no",
-        ])?;
+        ]) {
+            self.mpv.clear_motion();
+            return Err(error);
+        }
         self.queue_snapshot = QueueSnapshot::read(&self.mpv);
-        let clip_id = *self
-            .queue_snapshot
-            .ids
-            .get(index)
-            .ok_or("Could not queue the Live Photo clip")?;
-        self.live = Some(LivePreview { photo_id, clip_id });
+        let Some(&clip_id) = self.queue_snapshot.ids.get(index) else {
+            self.mpv.clear_motion();
+            return Err("Could not queue the Live Photo clip".into());
+        };
+        self.live = Some(LivePreview {
+            photo_id,
+            clip_id,
+            title: self.media.title.clone(),
+        });
         let result = self.animate_photo_change(index, clip_id, Transition::Fade);
         if result.is_err() {
             self.finish_live(false);
         }
         result
+    }
+
+    fn embedded_motion(&self) -> Option<&motion_photo::Clip> {
+        self.motion_clip
+            .as_ref()
+            .filter(|clip| clip.photo() == Path::new(&self.media.path))
     }
 
     fn finish_live(&mut self, resume_photo: bool) {
@@ -1660,6 +1696,7 @@ impl App {
         if let Some(index) = queue.ids.iter().position(|id| *id == preview.clip_id) {
             let _ = self.mpv.command(&["playlist-remove", &index.to_string()]);
         }
+        self.mpv.clear_motion();
         self.queue_snapshot = QueueSnapshot::read(&self.mpv);
     }
 
@@ -3184,6 +3221,10 @@ impl App {
                     && self.live.as_ref().is_some_and(|live| live.clip_id == id)
                 {
                     self.finish_live(true);
+                    if let Some(error) = error {
+                        self.note(format!("Couldn’t play the Live clip: {error}"));
+                    }
+                    return true;
                 }
                 if let Some(error) = error.or_else(|| {
                     interrupted.then(|| "Connection ended before the end of the video.".into())
@@ -3587,11 +3628,14 @@ impl App {
                     .filter(|_| self.media.kind == Kind::Image)
                     .map(|folder| (folder.index, folder.files().len())),
                 live_available: self.media.kind == Kind::Image
-                    && self
-                        .photos
-                        .as_ref()
-                        .is_some_and(|folder| folder.live_clip().is_some()),
+                    && self.photo_switch.is_none()
+                    && (self.embedded_motion().is_some()
+                        || self
+                            .photos
+                            .as_ref()
+                            .is_some_and(|folder| folder.live_clip().is_some())),
                 live_playing: self.live.is_some(),
+                photo_origin: self.timing.photo_origin,
                 timeline: hover.map(|hover| ui::TimelineView {
                     hover,
                     seconds: hover.fraction * self.timing.duration,
@@ -3969,6 +4013,7 @@ fn entry(
         photos: None,
         photo_direction: 1,
         live: None,
+        motion_clip: None,
         stream: None,
         history,
         watch: None,

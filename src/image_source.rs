@@ -1,21 +1,81 @@
 use image_webp::{LoopCount, WebPDecoder};
 use resvg::{tiny_skia, usvg};
 #[cfg(not(target_os = "macos"))]
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::{
     borrow::Cow,
     fs::File,
     io::{BufReader, BufWriter, Read, Seek},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc::{self, Receiver},
+    },
+    thread,
 };
 use tempfile::NamedTempFile;
 
 #[cfg(target_os = "macos")]
 mod mac_fonts;
 
+pub struct Prepared {
+    pub file: Option<NamedTempFile>,
+    pub raw_mode: Option<&'static str>,
+}
+
+pub struct Job {
+    cancelled: Arc<AtomicBool>,
+    result: Receiver<Result<Prepared, String>>,
+}
+
+impl Job {
+    pub fn start(path: PathBuf, raw: bool) -> Result<Self, String> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
+        let (send, result) = mpsc::channel();
+        thread::Builder::new()
+            .name("coffee-photo-decode".into())
+            .spawn(move || {
+                let result = if raw {
+                    crate::raw_source::develop(&path, &stop).map(|out| Prepared {
+                        file: Some(out.file),
+                        raw_mode: Some(out.mode),
+                    })
+                } else {
+                    crate::extended_photo::decode_until(&path, &stop).map(|file| Prepared {
+                        file,
+                        raw_mode: None,
+                    })
+                };
+                let _ = send.send(result);
+            })
+            .map_err(|e| format!("Could not start the photo decoder: {e}"))?;
+        Ok(Self { cancelled, result })
+    }
+
+    pub fn take_result(&self) -> Option<Result<Prepared, String>> {
+        match self.result.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Some(Err("Photo decoder stopped unexpectedly.".into()))
+            }
+        }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Relaxed);
+    }
+}
+
 pub fn prepare_local(path: &Path) -> Result<Option<NamedTempFile>, String> {
     if is_local_svg(path) {
         svg_preview(path).map(Some)
+    } else if let Some(preview) = crate::extended_photo::decode(path)? {
+        Ok(Some(preview))
     } else if crate::hdr_photo::maybe_jpeg(path) {
         crate::hdr_photo::jpeg(path)
     } else if let Some(preview) = animated_webp(path)? {

@@ -4,8 +4,8 @@ use std::{
     process::Command,
 };
 
-const VIDEO_EXTENSIONS: &str = "mp4 m4v mkv webm mov qt avi mpeg mpg m1v m2v m2t m2ts mts ts ogv wmv asf flv f4v vob 3gp 3g2 mxf dv rm rmvb nut sdp h264 h265 hevc h266 vvc ivf y4m";
-const AUDIO_EXTENSIONS: &str = "mp3 mp2 flac wav wave m4a m4b opus aac ogg oga wma aiff aif aifc alac ac3 eac3 dts ape mka adts wv tta caf au amr mid midi";
+const VIDEO_EXTENSIONS: &str = "mp4 m4v mkv webm mov qt avi mpeg mpg m1v m2v m2t m2ts mts ts ogv wmv asf flv f4v vob 3gp 3g2 mxf dv rm rmvb nut sdp h264 h265 hevc h266 vvc ivf y4m apv";
+const AUDIO_EXTENSIONS: &str = "mp3 mp2 flac wav wave m4a m4b opus aac ogg oga wma aiff aif aifc alac ac3 eac3 dts ape mka adts wv tta caf au amr mid midi dsf dff spx mpc tak mod xm s3m it";
 
 fn media_extensions() -> impl Iterator<Item = &'static str> {
     [
@@ -20,12 +20,20 @@ fn media_extensions() -> impl Iterator<Item = &'static str> {
 
 #[cfg(test)]
 #[test]
-fn media_filter_includes_camera_raw_and_elementary_video() {
+fn picker_includes_new_photo_video_and_audio_extensions() {
     let (_, extensions) = picker_filter(crate::Picker::Files);
     for extension in [
-        "arw", "dng", "cr2", "cr3", "nef", "raf", "h264", "h266", "vvc", "ivf", "y4m", "asf",
+        "arw", "dng", "cr2", "cr3", "nef", "raf", "rw2", "orf", "pef", "jxl", "jxr", "hdp", "wdp",
+        "h264", "h266", "vvc", "ivf", "y4m", "asf", "apv",
     ] {
         assert!(extensions.contains(&extension), "{extension}");
+    }
+    let (_, audio) = picker_filter(crate::Picker::SlideshowMusic);
+    for extension in ["dsf", "dff", "spx", "mpc", "tak", "mod", "xm", "s3m", "it"] {
+        assert!(
+            extensions.contains(&extension) && audio.contains(&extension),
+            "{extension}"
+        );
     }
     assert!(crate::state::image_path("/local/Portrait.DNG"));
     assert!(!crate::state::image_path(

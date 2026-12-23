@@ -16,6 +16,8 @@ install -Dm644 LICENSE "$package_root/usr/share/doc/coffee/copyright"
 install -Dm644 assets/LUCIDE-LICENSE "$package_root/usr/share/doc/coffee/LUCIDE-LICENSE"
 install -Dm644 packaging/PHOTO-CODEC-NOTICES.txt "$package_root/usr/share/doc/coffee/PHOTO-CODEC-NOTICES.txt"
 install -Dm644 packaging/Apache-2.0.txt "$package_root/usr/share/doc/coffee/Apache-2.0.txt"
+install -Dm644 packaging/JPEG-XR-LICENSE.txt "$package_root/usr/share/doc/coffee/JPEG-XR-LICENSE.txt"
+install -Dm644 packaging/TRACKER-LICENSE.txt "$package_root/usr/share/doc/coffee/TRACKER-LICENSE.txt"
 deb_arch="$(dpkg --print-architecture)"
 cat > "$package_root/DEBIAN/control" <<EOF
 Package: coffee-media-player

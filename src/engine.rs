@@ -284,7 +284,7 @@ pub struct Engine {
     prepared_source: RefCell<Option<tempfile::NamedTempFile>>,
     source_error: RefCell<Option<String>>,
     midi: RefCell<Option<PendingMidi>>,
-    raw: RefCell<Option<(u64, crate::raw_source::Job)>>,
+    photo_decode: RefCell<Option<(u64, bool, crate::image_source::Job)>>,
     raw_mode: Cell<Option<&'static str>>,
     cancelled_source: Cell<bool>,
     cache: Option<crate::preload::Cache>,
@@ -430,7 +430,7 @@ impl Engine {
             handle,
             prepared_source: RefCell::new(None),
             source_error: RefCell::new(None),
-            raw: RefCell::new(None),
+            photo_decode: RefCell::new(None),
             raw_mode: Cell::new(None),
             midi: RefCell::new(None),
             cancelled_source: Cell::new(false),
@@ -627,7 +627,7 @@ impl Engine {
         };
         if interrupt {
             self.cancel_midi();
-            self.cancel_raw();
+            self.cancel_photo_decode();
         }
         let strings = args
             .iter()
@@ -808,7 +808,7 @@ impl Engine {
 
     pub fn event(&self, seconds: f64) -> Option<Event> {
         self.poll_midi();
-        self.poll_raw();
+        self.poll_photo_decode();
         let ptr = unsafe { (self.api.wait_event)(self.handle, seconds) };
         let event = unsafe { ptr.as_ref()? };
         Some(match event.id {
@@ -945,28 +945,15 @@ impl Engine {
             self.continue_hook(hook);
             return;
         };
-        if let Some(midi) = crate::midi::local_path(path) {
-            match crate::midi::Job::start(midi.to_owned()) {
+        if let Some(audio) =
+            crate::midi::local_path(path).or_else(|| crate::tracker::local_path(path))
+        {
+            match crate::midi::Job::start(audio.to_owned()) {
                 Ok(job) => {
                     self.midi.replace(Some(PendingMidi { hook, job }));
                 }
                 Err(error) => {
                     self.fail_midi(error);
-                    self.continue_hook(hook);
-                }
-            }
-            return;
-        }
-        if crate::raw_source::local(Path::new(path)) {
-            if self.photo_zoom.get() != crate::state::PhotoZoom::Fit {
-                let _ = self.apply_photo_zoom();
-            }
-            match crate::raw_source::Job::start(path.into()) {
-                Ok(job) => {
-                    self.raw.replace(Some((hook, job)));
-                }
-                Err(error) => {
-                    self.fail_raw(error);
                     self.continue_hook(hook);
                 }
             }
@@ -984,78 +971,106 @@ impl Engine {
                 "protocol_whitelist=udp,rtp",
             );
         }
-        self.prepare_image_source(path);
-        self.continue_hook(hook);
+        if !self.prepare_image_source(path, hook) {
+            self.continue_hook(hook);
+        }
     }
 
     pub fn raw_mode(&self) -> Option<&'static str> {
         self.raw_mode.get()
     }
 
-    fn fail_raw(&self, error: String) {
-        let _ = self.set("stream-open-filename", "coffee-ram://unreadable-raw");
+    pub fn stage_motion(&self, clip: crate::motion_photo::Clip) -> String {
+        self.stream_slot.stage_motion(clip)
+    }
+
+    pub fn clear_motion(&self) {
+        self.stream_slot.clear_motion();
+    }
+
+    fn image_decode_error(&self, error: String, raw: bool) {
+        if raw {
+            // A RAW file may look like an ordinary TIFF to libavformat.
+            let _ = self.set("stream-open-filename", "coffee-ram://unreadable-raw");
+        }
         self.source_error.replace(Some(error));
     }
 
-    fn cancel_raw(&self) {
-        if let Some((hook, job)) = self.raw.take() {
+    fn cancel_photo_decode(&self) {
+        if let Some((hook, _, job)) = self.photo_decode.take() {
             self.cancelled_source.set(true);
             drop(job);
-            let _ = self.set("stream-open-filename", "coffee-ram://cancelled-raw");
+            let _ = self.set("stream-open-filename", "coffee-ram://cancelled-photo");
             self.continue_hook(hook);
         }
     }
 
-    fn poll_raw(&self) {
+    fn poll_photo_decode(&self) {
         let result = self
-            .raw
+            .photo_decode
             .borrow()
             .as_ref()
-            .and_then(|(_, job)| job.take_result());
+            .and_then(|(_, _, job)| job.take_result());
         if let Some(result) = result
-            && let Some((hook, _)) = self.raw.take()
+            && let Some((hook, raw, _)) = self.photo_decode.take()
         {
             let result = result.and_then(|out| {
-                self.set("stream-open-filename", &out.file.path().to_string_lossy())?;
-                self.prepared_source.replace(Some(out.file));
-                self.raw_mode.set(Some(out.mode));
+                if let Some(file) = out.file {
+                    self.use_prepared_image(file)?;
+                }
+                self.raw_mode.set(out.raw_mode);
                 Ok(())
             });
             if let Err(error) = result {
-                self.fail_raw(error);
+                self.image_decode_error(error, raw);
             }
             self.continue_hook(hook);
         }
     }
 
-    fn prepare_image_source(&self, path: &str) {
+    fn use_prepared_image(&self, file: tempfile::NamedTempFile) -> Result<(), String> {
+        self.set("stream-open-filename", &file.path().to_string_lossy())?;
+        if file.path().extension().is_some_and(|ext| ext == "apng") {
+            let _ = self.set("file-local-options/demuxer-lavf-o", "ignore_loop=0");
+        }
+        self.prepared_source.replace(Some(file));
+        Ok(())
+    }
+
+    // True when a background decoder has taken responsibility for this hook.
+    fn prepare_image_source(&self, path: &str, hook: u64) -> bool {
         if crate::state::image_path(path) && self.photo_zoom.get() != crate::state::PhotoZoom::Fit {
             let _ = self.apply_photo_zoom();
         }
         let path = Path::new(path);
         if let Some(asset) = self.cache.as_ref().and_then(|cache| cache.get(path)) {
-            let animated_webp = asset.animated_webp;
+            let prepared_animation = asset.prepared_animation;
             let uri = self.stream_slot.stage(asset);
             if self.set("stream-open-filename", &uri).is_ok() {
                 let _ = self.set("file-local-options/cache", "no");
-                if animated_webp {
+                if prepared_animation {
                     let _ = self.set("file-local-options/demuxer-lavf-o", "ignore_loop=0");
                 }
-                return;
+                return false;
             }
+        }
+        let raw = crate::raw_source::local(path);
+        if raw || crate::extended_photo::local(path) {
+            return match crate::image_source::Job::start(path.to_owned(), raw) {
+                Ok(job) => {
+                    self.photo_decode.replace(Some((hook, raw, job)));
+                    true
+                }
+                Err(error) => {
+                    self.image_decode_error(error, raw);
+                    false
+                }
+            };
         }
         let media = crate::image_source::prepare_local(path);
         match media {
             Ok(Some(preview)) => {
-                if self
-                    .set("stream-open-filename", &preview.path().to_string_lossy())
-                    .is_ok()
-                {
-                    if preview.path().extension().is_some_and(|ext| ext == "apng") {
-                        let _ = self.set("file-local-options/demuxer-lavf-o", "ignore_loop=0");
-                    }
-                    self.prepared_source.replace(Some(preview));
-                }
+                let _ = self.use_prepared_image(preview);
             }
             Ok(None) => {}
             Err(error) if crate::image_source::is_local_svg(path) => {
@@ -1066,6 +1081,7 @@ impl Engine {
             }
             Err(error) => eprintln!("{error}"),
         }
+        false
     }
 }
 
@@ -1133,7 +1149,7 @@ unsafe fn copy_snapshot(node: &Node, max_pixels: usize) -> Option<Snapshot> {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.cancel_midi();
-        self.cancel_raw();
+        self.cancel_photo_decode();
         unsafe { (self.api.destroy)(self.handle) };
     }
 }

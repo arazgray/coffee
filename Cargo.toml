@@ -7,11 +7,14 @@ description = "Coffee, a native libmpv media player"
 [dependencies]
 arboard = { version = "3.7", features = ["wayland-data-control"] }
 ash = { version = "0.38", default-features = false, features = ["loaded"] }
+half = "2"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "qoi", "tga", "tiff", "webp"] }
 image-webp = "0.2"
 imagesize = "0.15"
+jxl-oxide = { version = "0.12.6", default-features = false }
 libloading = "0.9"
 moxcms = "0.8"
+openreadout-jpegxr = "0.4"
 png = "0.18"
 resvg = { version = "0.50", default-features = false, features = ["text", "system-fonts", "raster-images"] }
 roxmltree = "0.21"
@@ -24,6 +27,8 @@ ureq = { version = "3.1", default-features = false, features = ["rustls"] }
 ultrahdr-core = "0.4.1"
 ultrahdr-rs = "0.3.5"
 url = "2.5"
+xmrs = { version = "0.15.2", default-features = false, features = ["std", "import_mod", "import_xm", "import_s3m", "import_it"] }
+xmrsplayer = { version = "0.15", default-features = false, features = ["std", "synth_opl"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
