@@ -6,6 +6,7 @@ Requires FFmpeg with libx265 and Pillow. If mkvmerge is on PATH, also test
 container-only HDR metadata. This test reads pixels via mpv's screenshot command.
 """
 
+from collections import Counter
 import os
 from pathlib import Path
 import runpy
@@ -69,6 +70,19 @@ def max_delta(a, b):
     return max(abs(x - y) for p, q in zip(a, b) for x, y in zip(p, q))
 
 
+def hud_palette(app, path):
+    app.call("screenshot-to-file", str(path), "window")
+    with Image.open(path) as image:
+        rgb = image.convert("RGB")
+        pixels = getattr(rgb, "get_flattened_data", rgb.getdata)
+        colors = Counter(pixel for pixel in pixels()
+                         if max(pixel) - min(pixel) >= 4)
+    # A large opaque settings background stands out against the neutral ramp.
+    panel, count = colors.most_common(1)[0]
+    assert count > 200, (panel, count)
+    return panel
+
+
 def main(exe, probe, pq_clip=None):
     with tempfile.TemporaryDirectory(prefix="coffee-hdr-") as name:
         root = Path(name)
@@ -92,7 +106,7 @@ def main(exe, probe, pq_clip=None):
                 containers[label] = path
         ipc, overlay = root / "mpv.sock", root / "overlay"
         env = {
-            **os.environ, "XDG_RUNTIME_DIR": name, "XDG_STATE_HOME": str(root / "state"),
+            **os.environ, "XDG_STATE_HOME": str(root / "state"),
             "XDG_CONFIG_HOME": str(root / "config"), "COFFEE_LIBMPV": probe,
             "COFFEE_TEST_IPC": str(ipc), "COFFEE_TEST_OSD": str(overlay),
         }
@@ -115,20 +129,37 @@ def main(exe, probe, pq_clip=None):
                         if auto_target == "srgb":
                             same_ramp(sample(app, root / "pq-auto.png"), [(ref,) * 3 for ref in CHROME_158], 2)
                         app.call("keypress", "p")
+                        wait(lambda: app.label("Off (SDR only)"), "Playback settings did not open")
+                        palette = [hud_palette(app, root / "hud-auto.png")]
                         app.click("Off (SDR only)")
                         wait(lambda: app.get("target-trc") == "srgb"
                              and app.get("video-target-params/gamma") == "srgb" and app.get("lut"),
                              "SDR sRGB conversion did not activate")
                         actual = sample(app, root / "pq.png")
+                        palette.append(hud_palette(app, root / "hud-off.png"))
                         print("libmpv:", app.get("mpv-version"), "automatic SDR transfer:", auto_target, flush=True)
                         print("PQ sRGB (Coffee):", actual, "Chrome 158:", CHROME_158, flush=True)
                         same_ramp(actual, [(ref,) * 3 for ref in CHROME_158], 2)
+
+                        app.click("Prefer native HDR")
+                        wait(lambda: app.get("target-colorspace-hint") in (True, "yes")
+                             and app.get("video-target-params/gamma") == auto_target and app.get("lut"),
+                             "Prefer native HDR sent an HDR surface to this SDR desktop")
+                        assert app.get("target-colorspace-hint-mode") == "target"
+                        palette.append(hud_palette(app, root / "hud-prefer.png"))
+                        app.click("Off (SDR only)")
+                        wait(lambda: app.get("target-trc") == "srgb" and app.get("lut"),
+                             "SDR mode did not return")
+                        assert app.get("treat-srgb-as-power22") == "input"
+                        assert max_delta(palette[:1] * len(palette), palette) <= 2, palette
+                        print("Playback settings palette stays stable across all three HDR modes:", palette)
 
                         # Edit a single parameter in the real Playback UI and
                         # check that a new GPU LUT and different pixels result.
                         first = app.get("lut")
                         app.click("Custom Mapping")
                         app.click("Use custom values")
+                        original_mapping_panel = hud_palette(app, root / "hud-custom-before.png")
                         match = wait(lambda: app.label("Auto"), "Missing manual source peak")
                         w, h = map(int, app.ass().splitlines()[0].split())
                         size = app.get("osd-dimensions")
@@ -140,6 +171,8 @@ def main(exe, probe, pq_clip=None):
                              "Manual peak did not change the active conversion")
                         custom_pixels = sample(app, root / "custom.png")
                         assert custom_pixels != actual
+                        new_mapping_panel = hud_palette(app, root / "hud-custom-after.png")
+                        same_ramp([original_mapping_panel], [new_mapping_panel], 2)
                         custom_lut = app.get("lut")
                         app.click("Chrome default (RWTMO)")
                         wait(lambda: app.get("lut") and app.get("lut") != custom_lut,

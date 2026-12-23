@@ -20,7 +20,7 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             ca-certificates curl gcc ffmpeg libmpv2 libgl1-mesa-dri libglx-mesa0 mesa-vulkan-drivers \
-            fonts-dejavu-core python3 xvfb xauth
+             fonts-dejavu-core python3 python3-pil xvfb xauth
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt

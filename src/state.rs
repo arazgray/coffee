@@ -15,7 +15,10 @@ impl Hdr {
         let (hint, mode, transfer, primaries) = match self {
             Self::Off => ("no", "target", "srgb", "bt.709"),
             Self::Auto => ("auto", "target", "auto", "auto"),
-            Self::Prefer => ("yes", "source", "auto", "auto"),
+            // Request HDR in the display's preferred color space, not the
+            // source's. Sending a PQ surface to an SDR Wayland compositor
+            // makes it tone-map the entire window, including Coffee's HUD.
+            Self::Prefer => ("yes", "target", "auto", "auto"),
         };
         mpv.set("target-trc", transfer)?;
         mpv.set("target-prim", primaries)?;
@@ -174,8 +177,8 @@ impl RenderMode {
     }
 }
 
-pub const RAW_EXTENSIONS: &str = "arw dng cr2 cr3 nef raf rw2 orf pef";
-pub const PHOTO_EXTENSIONS: &str = "jpg jpeg jfif jpe png apng webp gif avif bmp tif tiff tff psd svg jxl jxr wdp hdp heic heif heics heifs qoi ico jp2 j2k j2c tga dds hdr exr pbm pgm ppm pam";
+pub const RAW_EXTENSIONS: &str = "arw dng cr2 cr3 crw nef nrw raf rw2 orf pef ptx srf sr2 srw rwl 3fr fff iiq cap mef dcr kdc k25 k26 mrw erf bay";
+pub const PHOTO_EXTENSIONS: &str = "jpg jpeg jfif jif jpe png apng webp gif avif bmp dib tif tiff tff psd svg svgz jxl jxr wdp hdp heic heif heics heifs qoi ico cur jp2 j2k j2c jpf jpx jls tga vda icb vst dds hdr exr pbm pgm ppm pnm pam pcx ilbm lbm ras sgi rgb rgba bw xbm xpm xwd pict pct fits fit fts dpx pfm ff ora kra procreate";
 
 pub fn image_path(path: &str) -> bool {
     let url = if is_stream(path) {

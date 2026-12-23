@@ -500,6 +500,12 @@ impl Engine {
                 ("hwdec", automatic_hwdec),
                 ("target-colorspace-hint", "auto"),
                 ("target-colorspace-hint-mode", "target"),
+                // Keep the window's SDR color interpretation fixed. Changing
+                // these per file or when a video LUT is enabled also changes
+                // how gpu-next presents the controls and OSD.
+                ("treat-srgb-as-power22", "input"),
+                ("sdr-adjust-gamma", "yes"),
+                ("sub-hdr-peak", "sdr"),
                 ("geometry", &geometry),
                 ("auto-window-resize", "no"),
                 ("keepaspect-window", "no"),

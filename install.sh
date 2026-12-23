@@ -18,23 +18,22 @@ mv -f -- "$staged" "$binary"
 install -Dm644 assets/icon.png "$icons/coffee-media-player.png"
 install -Dm644 LICENSE "$data/coffee/LICENSE"
 install -Dm644 assets/LUCIDE-LICENSE "$data/coffee/LUCIDE-LICENSE"
+for license in PHOTO-CODEC-NOTICES.txt Apache-2.0.txt JPEG-XR-LICENSE.txt TRACKER-LICENSE.txt; do
+    install -Dm644 "packaging/$license" "$data/coffee/$license"
+done
 mkdir -p "$apps"
-cat > "$launcher" <<EOF
-[Desktop Entry]
-Version=1.0
-Type=Application
-Name=Coffee
-GenericName=Media Player
-Comment=Native Rust video, photo and music player
-Exec="$binary" %U
-Icon=coffee-media-player
-Terminal=false
-StartupNotify=false
-StartupWMClass=coffee
-Categories=AudioVideo;Audio;Video;Player;
-MimeType=video/mp4;video/webm;video/x-matroska;video/quicktime;video/mpeg;video/ogg;video/mp2t;video/x-msvideo;audio/mpeg;audio/mp4;audio/flac;audio/ogg;audio/vnd.wave;audio/x-wav;audio/aac;audio/opus;audio/x-opus+ogg;audio/midi;audio/x-midi;image/jpeg;image/png;image/apng;image/webp;image/gif;image/avif;image/bmp;image/tiff;image/vnd.adobe.photoshop;image/svg+xml;image/heic;image/heif;image/jxl;image/qoi;image/jp2;
-EOF
-if command -v desktop-file-validate >/dev/null 2>&1; then desktop-file-validate "$launcher"; fi
+staged="$(mktemp "$apps/.coffee-launcher.XXXXXX.desktop")"
+# Exec values have separate desktop-entry and quoted command-line escaping.
+escaped="$(printf '%s' "$binary" | sed 's/\\/\\\\\\\\/g; s/["`$]/\\\\&/g; s/%/%%/g')"
+while IFS= read -r line; do
+    case "$line" in
+        'Exec=coffee %U') printf 'Exec="%s" %%U\n' "$escaped" ;;
+        *) printf '%s\n' "$line" ;;
+    esac
+done < assets/coffee.desktop > "$staged"
+if command -v desktop-file-validate >/dev/null 2>&1; then desktop-file-validate "$staged"; fi
+chmod 0644 "$staged"
+mv -f -- "$staged" "$launcher"
 legacy="$apps/kahve-native.desktop"
 if [ -f "$legacy" ] && grep -Fxq 'Name=Kahve Player' "$legacy" &&
     grep -Fxq "Exec=\"$prefix/bin/kahve-native\" %U" "$legacy"; then

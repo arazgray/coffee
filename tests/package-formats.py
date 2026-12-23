@@ -8,8 +8,8 @@ import sys
 import tempfile
 from urllib.request import urlopen
 
-from audio_formats import write_dsd, write_modules
-from photo_formats import write_dng
+from audio_formats import write_dsd, write_modules, write_rmi_and_cue
+from photo_formats import write_dng, write_extended
 
 
 FIXTURES = Path(__file__).with_name("fixtures")
@@ -63,6 +63,12 @@ def main():
         smoke(binary, FIXTURES / "swatch.jxr", "32 × 24", "Format: png_pipe")
         smoke(binary, FIXTURES / "scrgb.jxr", "32 × 24", "Source range: HDR (PQ)")
         smoke(binary, FIXTURES / "sample.spx", "Audio codec: speex")
+        write_extended(root)
+        for extension in ("svgz", "ff", "ora", "kra", "procreate", "pcx"):
+            smoke(binary, root / f"swatch.{extension}", "32 × 24", preload=True)
+        write_rmi_and_cue(root)
+        for filename in ("one-note.rmi", "album.cue"):
+            smoke(binary, root / filename, "Audio codec: pcm_s16le")
         write_dsd(root)
         write_modules(root)
         for extension in ("dsf", "dff"):

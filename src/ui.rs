@@ -1814,9 +1814,9 @@ fn stream_panel(f: &mut Frame, v: View<'_>, stream: StreamView<'_>) {
             false,
             &shorten(
                 if stream.invalid {
-                    "Enter an HTTP(S), RTSP(S), RTP, or UDP URL."
+                    "Enter a supported stream URL."
                 } else {
-                    "HTTP(S), HLS, DASH, RTSP(S), RTP, and UDP."
+                    "HTTP(S), RTSP, RTMP, RTP, UDP, SRT, or RIST."
                 },
                 ((width - 28) / 7).max(1) as usize,
             ),

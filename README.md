@@ -21,15 +21,15 @@
 
 ## Download
 
-**Coffee 1.21** · [Latest release](https://github.com/arazgray/coffee/releases/latest) · [SHA-256 checksums](https://github.com/arazgray/coffee/releases/download/v1.21/SHA256SUMS.txt)
+**Coffee 1.22** · [Latest release](https://github.com/arazgray/coffee/releases/latest) · [SHA-256 checksums](https://github.com/arazgray/coffee/releases/download/v1.22/SHA256SUMS.txt)
 
 | OS | Architecture |
 | --- | --- |
-| Linux — Ubuntu, Kubuntu, Debian (`.deb`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.21/coffee-1.21.0-amd64.deb) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.21/coffee-1.21.0-arm64.deb) |
-| Linux — Fedora (`.rpm`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.21/coffee-media-player-1.21.0-1.x86_64.rpm) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.21/coffee-media-player-1.21.0-1.aarch64.rpm) |
-| Linux — Arch and other distributions (`.tar.gz`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.21/coffee-1.21.0-linux-x86_64.tar.gz) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.21/coffee-1.21.0-linux-aarch64.tar.gz) |
-| macOS (`.zip`) | [Apple Silicon (ARM64)](https://github.com/arazgray/coffee/releases/download/v1.21/coffee-1.21.0-macos-arm64.zip) · [Intel (x86-64)](https://github.com/arazgray/coffee/releases/download/v1.21/coffee-1.21.0-macos-x86_64.zip) |
-| Windows x64 | [Setup (.exe)](https://github.com/arazgray/coffee/releases/download/v1.21/coffee-1.21.0-windows-x86_64-setup.exe) · [Portable (.zip)](https://github.com/arazgray/coffee/releases/download/v1.21/coffee-1.21.0-windows-x86_64.zip) · [Runtime sources](https://github.com/arazgray/coffee/releases/download/v1.21/coffee-1.21.0-windows-x86_64-runtime-sources.zip) |
+| Linux — Ubuntu, Kubuntu, Debian (`.deb`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.22/coffee-1.22.0-amd64.deb) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.22/coffee-1.22.0-arm64.deb) |
+| Linux — Fedora (`.rpm`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.22/coffee-media-player-1.22.0-1.x86_64.rpm) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.22/coffee-media-player-1.22.0-1.aarch64.rpm) |
+| Linux — Arch and other distributions (`.tar.gz`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.22/coffee-1.22.0-linux-x86_64.tar.gz) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.22/coffee-1.22.0-linux-aarch64.tar.gz) |
+| macOS (`.zip`) | [Apple Silicon (ARM64)](https://github.com/arazgray/coffee/releases/download/v1.22/coffee-1.22.0-macos-arm64.zip) · [Intel (x86-64)](https://github.com/arazgray/coffee/releases/download/v1.22/coffee-1.22.0-macos-x86_64.zip) |
+| Windows x64 | [Setup (.exe)](https://github.com/arazgray/coffee/releases/download/v1.22/coffee-1.22.0-windows-x86_64-setup.exe) · [Portable (.zip)](https://github.com/arazgray/coffee/releases/download/v1.22/coffee-1.22.0-windows-x86_64.zip) · [Runtime sources](https://github.com/arazgray/coffee/releases/download/v1.22/coffee-1.22.0-windows-x86_64-runtime-sources.zip) |
 
 ## Install
 
@@ -96,8 +96,9 @@ Coffee uses the demuxers and decoders in its installed libmpv/FFmpeg build. The 
 | MPEG video and program streams / DVD | `.mpeg`, `.mpg`, `.m1v`, `.m2v`, `.vob` |
 | MPEG transport streams / AVCHD | `.ts`, `.m2t`, `.m2ts`, `.mts` |
 | Windows Media / ASF and Flash Video | `.wmv`, `.asf`, `.flv`, `.f4v` |
-| Broadcast and legacy formats | `.mxf`, `.dv`, `.rm`, `.rmvb`, `.nut` |
-| Elementary streams and test formats | `.h264`, `.h265`, `.hevc`, `.h266`, `.vvc`, `.ivf`, `.y4m`, `.apv` |
+| Broadcast and legacy formats | `.mxf`, `.dv`, `.rm`, `.rmvb`, `.nut`, `.gxf`, `.lxf`, `.nsv`, `.viv`, `.evo` |
+| Elementary streams and test formats | `.h264`, `.264`, `.h265`, `.265`, `.hevc`, `.h266`, `.vvc`, `.obu`, `.ivf`, `.y4m`, `.apv`, `.drc` |
+| Older animation and game video | `.mj2`, `.mjp2`, `.fli`, `.flc`, `.bik`, `.smk`, `.roq`, `.mve`, `.thp`, and other supported variants |
 
 **Video codecs:** H.264/AVC, H.265/HEVC, AV1, VP9, VP8, VP6, MPEG-1 Video, MPEG-2 Video, MPEG-4 Part 2 (including DivX/Xvid), H.261, H.263, Theora, VC-1, WMV7/8/9, Sorenson, RealVideo, Motion JPEG, DV, Apple ProRes, DNxHD/DNxHR, FFV1, CineForm, HuffYUV, UT Video, Hap, and raw/uncompressed video.
 
@@ -107,14 +108,17 @@ The package tests also decode **Dolby Vision** profiles 5 and 8.1 in MP4 and che
 
 **Streams:** HLS (`.m3u8`), MPEG-DASH (`.mpd`), and direct HTTP(S) media; RTSP/RTSPS camera URLs; and raw `rtp://` or `udp://` unicast and multicast. Examples: `rtsp://camera.local/live` and `udp://239.10.10.10:1234`. VLC-style `udp://@239.10.10.10:1234` also works. Use **Open Files** for a local `.sdp` session description when the RTP payload needs codec or channel details.
 
+**Open Stream** also accepts RTMP/RTMPS, SRT, and RIST when the runtime provides those protocols. Older JPEG 2000-based RED `.r3d` clips can play; newer REDCODE variants are not guaranteed.
+
 ### Photos
 
 - **JPEG** `.jpg`, `.jpeg`, `.jfif`, `.jpe`; **PNG/APNG** `.png`, `.apng`; **GIF** `.gif`; **WebP** `.webp` (lossy, lossless, transparency, and animation).
 - **AVIF** `.avif`; **HEIC/HEIF** `.heic`, `.heif`, `.heics`, `.heifs`; **JPEG XL** `.jxl` (still and animated); **JPEG XR** `.jxr`, `.wdp`, `.hdp`; **JPEG 2000** `.jp2`, `.j2k`, `.j2c`; **QOI** `.qoi`.
-- **TIFF** `.tif`, `.tiff` (also `.tff` if it contains TIFF data); **Photoshop** `.psd` (saved composite); **SVG** `.svg` (local static preview); **BMP** `.bmp`; **ICO** `.ico`; **Targa** `.tga`; **DDS** `.dds`; **Radiance HDR** `.hdr`; **OpenEXR** `.exr`; **Netpbm** `.pbm`, `.pgm`, `.ppm`, `.pam`.
-- **Camera RAW**: Sony `.arw`, `.dng` (including iPhone ProRAW), Canon `.cr2` and `.cr3`, Nikon `.nef`, Fujifilm `.raf`, Panasonic `.rw2`, OM System/Olympus `.orf`, and Pentax `.pef`. Coffee develops the sensor image locally with LibRaw 0.21 or newer. Press **I** to see whether you’re viewing the full decode or an embedded preview. Camera and compression support depends on LibRaw. On Linux, install your distribution’s `libraw` runtime if it is missing.
+- **TIFF**, **BMP/DIB**, **ICO/CUR**, **Targa**, **DDS**, **Radiance HDR**, **OpenEXR**, and **Netpbm**. The picker and photo controls also recognize **JPEG-LS**, **PCX**, **IFF ILBM**, **SGI**, **Sun Raster**, **X11 bitmaps**, **FITS**, **DPX**, and **PFM** where the runtime can decode them.
+- **Farbfeld** `.ff` and static **SVG/SVGZ**. Coffee opens the saved composite in `.psd`, `.ora` and `.kra`, and the embedded thumbnail in `.procreate`. Projects aren’t opened as layers, and files without a usable preview may not open.
+- **Camera RAW**: Coffee sends Canon `.crw`, Nikon `.nrw`, Sony `.srf`/`.sr2`, Samsung `.srw`, Leica `.rwl`, Hasselblad `.3fr`/`.fff`, Phase One `.iiq`/`.cap`, Pentax `.ptx`, Mamiya `.mef`, Kodak `.dcr`/`.kdc`/`.k25`/`.k26`, Minolta `.mrw`, Epson `.erf`, and Casio `.bay` to LibRaw, in addition to `.dng`, `.arw`, `.cr2`, `.cr3`, `.nef`, `.raf`, `.rw2`, `.orf` and `.pef`. Press **I** to check whether you’re viewing the full sensor decode or an embedded preview. Specific cameras and compressions depend on LibRaw 0.21 or later. On Linux, install your distribution’s `libraw` runtime if it is missing. GoPro `.gpr` requires a separate decoder and is not supported.
 
-Coffee renders local SVGs without an external decoder. Animations, scripts, and externally linked assets are not loaded.
+Coffee renders local SVG and SVGZ without an external decoder. Animations, scripts, and externally linked assets are not loaded.
 
 Full-resolution tiled HEIC/HEIF (common on iPhones) uses libheif with an HEVC decoder. The Debian package recommends `libheif-plugin-libde265`; Fedora users may need `libheif-freeworld` from RPM Fusion. Local animated WebP works on older FFmpeg builds too. Experimental WebP v2 is not supported.
 
@@ -128,7 +132,7 @@ Local JPEG XL doesn’t require FFmpeg’s optional decoder. The built-in JPEG X
 
 | Format / codec | Extensions |
 | --- | --- |
-| MPEG audio layers II and III | `.mp2`, `.mp3` |
+| MPEG audio layers I, II and III | `.mp1`, `.mp2`, `.mp3` |
 | AAC (including AAC-LC / HE-AAC) | `.aac`, `.adts`, `.m4a`, `.m4b` |
 | Apple Lossless | `.alac`, `.m4a`, `.m4b`, `.caf` |
 | Lossless audio (FLAC, Monkey’s Audio, WavPack, True Audio) | `.flac`, `.ape`, `.wv`, `.tta` |
@@ -140,15 +144,18 @@ Local JPEG XL doesn’t require FFmpeg’s optional decoder. The built-in JPEG X
 | Windows Media Audio | `.wma`, `.asf` |
 | Dolby Digital / Digital Plus, DTS, and AMR | `.ac3`, `.eac3`, `.dts`, `.amr` |
 | Matroska Audio | `.mka` |
-| Standard MIDI (formats 0 and 1) | `.mid`, `.midi` |
+| Standard MIDI (formats 0 and 1), including RIFF MIDI | `.mid`, `.midi`, `.rmi` |
+| Other formats exposed by the runtime | Wave64 `.w64`, BWF `.bwf`, VOC `.voc`, Shorten `.shn`, WebM audio `.weba`, TrueHD `.thd`, and more |
 
 Coffee renders local MIDI files using a built-in, synthesized General MIDI sound bank. Set `COFFEE_SOUNDFONT` to an `.sf2` file to use different instruments. MIDI uses the regular queue and seek controls; rendering is limited to 30 minutes per file. The built-in bank uses original waveforms generated by `tools/make-midi-soundfont.py`.
 
 Many of the same audio codecs also play as tracks inside video containers, including AAC, AC-3, E-AC-3, DTS, TrueHD, FLAC, Opus, Vorbis, and PCM. Audio passthrough and multi-channel output depend on the audio hardware and system configuration.
 
+Extra tracker formats such as `.mtm`, `.stm`, `.669`, `.med`, `.mo3` and `.umx` use FFmpeg’s libopenmpt demuxer where available. Open a `.cue` sheet with the referenced audio files beside it. **Load Playlist** imports ASX, WPL, RAM and SMIL media references in order, but doesn’t reproduce SMIL timing or parallel playback.
+
 ## HDR and hardware decoding
 
-Coffee uses libmpv's `gpu-next` renderer. On Wayland it tries Vulkan first, keeping video on the native renderer and the controls in an SDR overlay. **Playback** contains **Off (SDR only)**, **Automatic HDR**, **Prefer native HDR**, **Custom Mapping**, **Video decoder**, and **Rendering quality**.
+Coffee uses libmpv’s `gpu-next` renderer. On Wayland it tries Vulkan first. The controls use a fixed SDR palette; on an SDR display, Coffee no longer asks the compositor to tone-map the entire window when you select **Prefer native HDR**. **Playback** also contains **Off (SDR only)**, **Automatic HDR**, **Custom Mapping**, **Video decoder**, and **Rendering quality**.
 
 For PQ/HDR10 or HLG played to a supported SDR target, Coffee uses the default SDR Reference White Tone Mapping Operator (RWTMO) from the [Skia revision pinned by Chrome 158](https://skia.googlesource.com/skia/+/3279352fdf1fbbd01a6dd024a52d3f178a6d5f07/src/codec/SkHdrAgtm.cpp). It prefers positive MaxCLL, then mastering-display maximum luminance, then 1,000 nits. It uses the video output's frame metadata, which mpv merges with stream metadata, and excludes renderer peak detection and MaxFALL. A PQ peak reported as exactly 10,000 nits with no corroborating metadata is indistinguishable from mpv's inferred nominal peak and is treated as unspecified.
 

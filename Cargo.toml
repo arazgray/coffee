@@ -1,12 +1,13 @@
 [package]
 name = "coffee"
-version = "1.21.0"
+version = "1.22.0"
 edition = "2024"
 description = "Coffee, a native libmpv media player"
 
 [dependencies]
 arboard = { version = "3.7", features = ["wayland-data-control"] }
 ash = { version = "0.38", default-features = false, features = ["loaded"] }
+flate2 = "1"
 half = "2"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "qoi", "tga", "tiff", "webp"] }
 image-webp = "0.2"
@@ -29,19 +30,16 @@ ultrahdr-rs = "0.3.5"
 url = "2.5"
 xmrs = { version = "0.15.2", default-features = false, features = ["std", "import_mod", "import_xm", "import_s3m", "import_it"] }
 xmrsplayer = { version = "0.15", default-features = false, features = ["std", "synth_opl"] }
+zip = { version = "4.6", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
-flate2 = "1"
 pollster = "0.4"
 tar = "0.4"
 x11rb = "0.13"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-[target.'cfg(windows)'.dependencies]
-zip = { version = "4.6", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 rfd = { version = "0.15", default-features = false }

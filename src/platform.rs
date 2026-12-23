@@ -4,8 +4,8 @@ use std::{
     process::Command,
 };
 
-const VIDEO_EXTENSIONS: &str = "mp4 m4v mkv webm mov qt avi mpeg mpg m1v m2v m2t m2ts mts ts ogv wmv asf flv f4v vob 3gp 3g2 mxf dv rm rmvb nut sdp h264 h265 hevc h266 vvc ivf y4m apv";
-const AUDIO_EXTENSIONS: &str = "mp3 mp2 flac wav wave m4a m4b opus aac ogg oga wma aiff aif aifc alac ac3 eac3 dts ape mka adts wv tta caf au amr mid midi dsf dff spx mpc tak mod xm s3m it";
+const VIDEO_EXTENSIONS: &str = "mp4 m4v mkv webm mov qt avi mpeg mpg m1v m2v m2t m2ts mts ts ogv wmv asf flv f4v vob evo 3gp 3g2 mxf dv rm rmvb rv nut sdp h264 264 h265 265 hevc h266 vvc obu ivf y4m apv mj2 mjp2 drc gxf lxf viv nsv fli flc amv mtv roq bik smk mve pss thp usm sfd film vqa r3d";
+const AUDIO_EXTENSIONS: &str = "mp3 mp2 mp1 flac wav wave bwf w64 m4a m4b opus aac ogg oga wma aiff aif aifc alac ac3 eac3 ec3 dts dtshd thd mlp ape mka weba adts latm wv tta caf au snd amr awb gsm ra oma aa3 at3 ircam sph voc shn cue mid midi rmi dsf dff spx mpc mpp mp+ tak mod xm s3m it mtm stm 669 far med mmd okt ult amf dsm dbm dmf gdm j2b psm pt36 ptm imf mo3 umx brstm bcstm bfstm vag fsb xma wem";
 
 fn media_extensions() -> impl Iterator<Item = &'static str> {
     [
@@ -24,12 +24,16 @@ fn picker_includes_new_photo_video_and_audio_extensions() {
     let (_, extensions) = picker_filter(crate::Picker::Files);
     for extension in [
         "arw", "dng", "cr2", "cr3", "nef", "raf", "rw2", "orf", "pef", "jxl", "jxr", "hdp", "wdp",
-        "h264", "h266", "vvc", "ivf", "y4m", "asf", "apv",
+        "h264", "h266", "vvc", "ivf", "y4m", "asf", "apv", "jls", "dpx", "fits", "svgz", "ora",
+        "crw", "nrw", "3fr", "iiq", "obu", "mj2", "bik", "r3d",
     ] {
         assert!(extensions.contains(&extension), "{extension}");
     }
     let (_, audio) = picker_filter(crate::Picker::SlideshowMusic);
-    for extension in ["dsf", "dff", "spx", "mpc", "tak", "mod", "xm", "s3m", "it"] {
+    for extension in [
+        "dsf", "dff", "spx", "mpc", "tak", "mod", "xm", "s3m", "it", "rmi", "w64", "thd", "shn",
+        "weba", "med", "mo3",
+    ] {
         assert!(
             extensions.contains(&extension) && audio.contains(&extension),
             "{extension}"
@@ -47,10 +51,20 @@ fn picker_filter(picker: crate::Picker) -> (&'static str, Vec<&'static str>) {
     match picker {
         Files | Add | Locate => ("Media files", media_extensions().collect()),
         SlideshowMusic => ("Audio files", AUDIO_EXTENSIONS.split_whitespace().collect()),
-        Subtitles => ("Subtitle files", vec!["srt", "vtt", "ass", "ssa", "sub"]),
+        Subtitles => (
+            "Subtitle files",
+            vec![
+                "srt", "vtt", "ass", "ssa", "sub", "idx", "smi", "sami", "sup", "scc",
+            ],
+        ),
         Save => ("Coffee playlists", vec!["json"]),
         SaveVideo => ("Video file", vec!["mp4", "mov", "mkv"]),
-        Load => ("Playlists", vec!["json", "m3u", "m3u8", "xspf", "pls"]),
+        Load => (
+            "Playlists",
+            vec![
+                "json", "m3u", "m3u8", "xspf", "pls", "asx", "wpl", "smil", "ram",
+            ],
+        ),
     }
 }
 

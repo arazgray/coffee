@@ -7,7 +7,6 @@ use serde_json::Value;
 use std::{
     io::{self, BufWriter, Write},
     sync::mpsc::{self, Receiver, TryRecvError},
-    time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
 
@@ -557,7 +556,6 @@ pub struct Renderer {
     applied: Option<Key>,
     pending: Option<(Key, Finished)>,
     cache: Option<(Key, NamedTempFile)>,
-    sdr_output: Option<(String, Instant)>,
 }
 
 impl Renderer {
@@ -574,31 +572,6 @@ impl Renderer {
         {
             mpv.set("lut", "")?;
             self.applied = None;
-        }
-        if key.is_some() && self.sdr_output.is_none() {
-            // gpu-next normally treats an sRGB swapchain as a pure power
-            // 2.2 target. Request its piecewise sRGB interpretation for HDR
-            // conversion, while leaving the default input behavior alone.
-            let option = "treat-srgb-as-power22";
-            let previous = mpv.get(option).as_str().unwrap_or("auto").to_owned();
-            mpv.set(option, "input")?;
-            self.sdr_output = Some((previous, Instant::now()));
-            return Ok(());
-        }
-        if key.is_none()
-            && let Some((previous, _)) = &self.sdr_output
-        {
-            mpv.set("treat-srgb-as-power22", previous)?;
-            self.sdr_output = None;
-        }
-        // Let the swapchain report the new effective transfer before
-        // choosing a LUT. True gamma 2.2 targets still report gamma2.2.
-        if self
-            .sdr_output
-            .as_ref()
-            .is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(300))
-        {
-            return Ok(());
         }
         let mut change = self.requested != key;
         self.requested = key;

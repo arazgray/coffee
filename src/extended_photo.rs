@@ -1,9 +1,9 @@
-//! Portable JPEG XL and JPEG XR decoding for builds without those FFmpeg decoders.
+//! Image formats and embedded previews not handled by the playback runtime.
 use jxl_oxide::{AllocTracker, JxlImage, PixelFormat};
 use openreadout_jpegxr::SampleType;
 use std::{
     borrow::Cow,
-    io::{BufWriter, Write},
+    io::{BufWriter, Cursor, Read, Write},
     path::Path,
     sync::{
         Mutex,
@@ -31,6 +31,8 @@ pub fn local(path: &Path) -> bool {
 enum Format {
     Xl,
     Xr,
+    Farbfeld,
+    Archive(&'static [&'static str]),
 }
 
 fn format(path: &Path) -> Option<Format> {
@@ -38,13 +40,17 @@ fn format(path: &Path) -> Option<Format> {
         return None;
     }
     let ext = path.extension()?.to_str()?;
-    if ext.eq_ignore_ascii_case("jxl") {
-        Some(Format::Xl)
-    } else {
-        ["jxr", "hdp", "wdp"]
-            .iter()
-            .any(|e| ext.eq_ignore_ascii_case(e))
-            .then_some(Format::Xr)
+    match ext.to_ascii_lowercase().as_str() {
+        "jxl" => Some(Format::Xl),
+        "jxr" | "hdp" | "wdp" => Some(Format::Xr),
+        "ff" => Some(Format::Farbfeld),
+        "ora" => Some(Format::Archive(&[
+            "mergedimage.png",
+            "Thumbnails/thumbnail.png",
+        ])),
+        "kra" => Some(Format::Archive(&["mergedimage.png", "preview.png"])),
+        "procreate" => Some(Format::Archive(&["QuickLook/Thumbnail.png"])),
+        _ => None,
     }
 }
 
@@ -57,6 +63,8 @@ pub fn decode_until(path: &Path, stop: &AtomicBool) -> Result<Option<NamedTempFi
     match format {
         Format::Xl => jpeg_xl(path, stop).map(Some),
         Format::Xr => jpeg_xr(path, stop).map(Some),
+        Format::Farbfeld => farbfeld(path).map(Some),
+        Format::Archive(names) => archive_preview(path, names, stop).map(Some),
     }
 }
 
@@ -73,6 +81,75 @@ fn temporary(suffix: &str) -> std::io::Result<NamedTempFile> {
         .prefix("coffee-")
         .suffix(suffix)
         .tempfile()
+}
+
+fn farbfeld(path: &Path) -> Result<NamedTempFile, String> {
+    let input = crate::library::read_bounded(path, INPUT_LIMIT)
+        .map_err(|error| format!("Farbfeld: {error}"))?;
+    let (header, pixels) = input
+        .split_at_checked(16)
+        .ok_or("Missing Farbfeld header.")?;
+    let width = u32::from_be_bytes(header[8..12].try_into().unwrap());
+    let height = u32::from_be_bytes(header[12..16].try_into().unwrap());
+    if &header[..8] != b"farbfeld"
+        || !crate::hdr_photo::within_limit(width, height)
+        || u64::from(width) * u64::from(height) * 8 != pixels.len() as u64
+    {
+        return Err("Invalid Farbfeld dimensions or pixel data.".into());
+    }
+    let file = temporary(".png").map_err(|e| format!("Farbfeld preview: {e}"))?;
+    let mut png = png::Encoder::new(BufWriter::new(file.as_file()), width, height);
+    png.set_depth(png::BitDepth::Sixteen);
+    png.set_color(png::ColorType::Rgba);
+    png.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+    png.write_header()
+        .and_then(|mut png| {
+            png.write_image_data(pixels)?;
+            png.finish()
+        })
+        .map_err(|e| format!("Farbfeld preview: {e}"))?;
+    Ok(file)
+}
+
+fn archive_preview(
+    path: &Path,
+    names: &[&str],
+    stop: &AtomicBool,
+) -> Result<NamedTempFile, String> {
+    let error = |e: &dyn std::fmt::Display| format!("Image preview: {e}");
+    let input = crate::library::read_bounded(path, INPUT_LIMIT).map_err(|e| error(&e))?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(input)).map_err(|e| error(&e))?;
+    // Read a named composite only. Never extract arbitrary archive members or
+    // treat project layers, scripts, or external references as content to load.
+    const PREVIEW_LIMIT: u64 = 64 * 1024 * 1024;
+    for name in names {
+        let Ok(member) = zip.by_name(name) else {
+            continue;
+        };
+        if member.size() > PREVIEW_LIMIT || !member.is_file() {
+            continue;
+        }
+        let mut data = Vec::new();
+        member
+            .take(PREVIEW_LIMIT + 1)
+            .read_to_end(&mut data)
+            .map_err(|e| error(&e))?;
+        active(stop)?;
+        if data.len() as u64 > PREVIEW_LIMIT {
+            continue;
+        }
+        let Ok(png) = png::Decoder::new(Cursor::new(&data)).read_info() else {
+            continue;
+        };
+        let info = png.info();
+        if !crate::hdr_photo::within_limit(info.width, info.height) {
+            continue;
+        }
+        let mut file = temporary(".png").map_err(|e| error(&e))?;
+        file.write_all(&data).map_err(|e| error(&e))?;
+        return Ok(file);
+    }
+    Err("No usable embedded PNG preview in this image project.".into())
 }
 
 fn jpeg_xl(path: &Path, stop: &AtomicBool) -> Result<NamedTempFile, String> {

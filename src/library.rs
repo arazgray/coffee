@@ -19,9 +19,11 @@ pub struct Playlist {
 
 pub fn stream_scheme(input: &str) -> Option<&str> {
     let (scheme, _) = input.split_once("://")?;
-    ["http", "https", "rtsp", "rtsps", "rtp", "udp"]
-        .into_iter()
-        .find(|candidate| scheme.eq_ignore_ascii_case(candidate))
+    [
+        "http", "https", "rtsp", "rtsps", "rtp", "udp", "rtmp", "rtmps", "srt", "rist",
+    ]
+    .into_iter()
+    .find(|candidate| scheme.eq_ignore_ascii_case(candidate))
 }
 
 pub fn normalize_stream(input: &str) -> Option<String> {
@@ -29,11 +31,11 @@ pub fn normalize_stream(input: &str) -> Option<String> {
     if input.bytes().any(|ch| ch.is_ascii_control()) {
         return None;
     }
-    let raw_transport = matches!(scheme, "udp" | "rtp");
+    let raw_transport = matches!(scheme, "udp" | "rtp" | "srt" | "rist");
     // `udp://@group:port` is VLC's listen syntax. FFmpeg expects the group
     // itself in the host; an empty `@` does not represent credentials.
     let (_, address) = input.split_once("://")?;
-    let input = if raw_transport {
+    let input = if matches!(scheme, "udp" | "rtp") {
         format!(
             "{scheme}://{}",
             address.strip_prefix('@').unwrap_or(address)
@@ -145,6 +147,14 @@ pub fn load(path: &Path) -> Result<Playlist, String> {
             files: load_pls(text)?,
             current: 0,
         }
+    } else if ["asx", "wpl", "smil"]
+        .iter()
+        .any(|suffix| extension.eq_ignore_ascii_case(suffix))
+    {
+        Playlist {
+            files: load_xml_references(text, extension)?,
+            current: 0,
+        }
     } else if text.trim().starts_with('{') {
         serde_json::from_str(text).map_err(|e| format!("Invalid playlist: {e}"))?
     } else {
@@ -184,6 +194,49 @@ pub fn load(path: &Path) -> Result<Playlist, String> {
     }
     result.current = result.current.min(result.files.len() - 1);
     Ok(result)
+}
+
+fn load_xml_references(text: &str, extension: &str) -> Result<Vec<String>, String> {
+    let name = extension.to_ascii_lowercase();
+    let options = roxmltree::ParsingOptions {
+        nodes_limit: 100_000,
+        ..Default::default()
+    };
+    let document = roxmltree::Document::parse_with_options(text, options)
+        .map_err(|error| format!("Invalid {name} playlist: {error}"))?;
+    let root = document.root_element();
+    let is = |node: roxmltree::Node<'_, '_>, tag| {
+        node.is_element() && node.tag_name().name().eq_ignore_ascii_case(tag)
+    };
+    if !is(root, if name == "asx" { "asx" } else { "smil" }) {
+        return Err(format!("Invalid {name} playlist: unexpected root element."));
+    }
+    let attribute = |node: roxmltree::Node<'_, '_>, attr| {
+        node.attributes()
+            .find(|a| a.name().eq_ignore_ascii_case(attr))
+            .map(|a| a.value().trim())
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+    };
+    if name == "asx" {
+        return Ok(root
+            .children()
+            .filter(|&n| is(n, "entry"))
+            .filter_map(|entry| {
+                entry
+                    .children()
+                    .filter(|&n| is(n, "ref"))
+                    .find_map(|n| attribute(n, "href"))
+            })
+            .collect());
+    }
+    Ok(root
+        .children()
+        .filter(|&n| is(n, "body"))
+        .flat_map(|body| body.descendants())
+        .filter(|&n| is(n, "media") || is(n, "audio") || is(n, "video"))
+        .filter_map(|n| attribute(n, "src"))
+        .collect())
 }
 
 fn load_pls(text: &str) -> Result<Vec<String>, String> {
@@ -328,6 +381,13 @@ mod tests {
             normalize("rtp://[ff15::1234]:5004").as_deref(),
             Some("rtp://[ff15::1234]:5004")
         );
+        for url in [
+            "rtmps://camera.local/live/stream",
+            "srt://127.0.0.1:9000?mode=caller",
+            "rist://127.0.0.1:9001",
+        ] {
+            assert_eq!(normalize_stream(url).as_deref(), Some(url));
+        }
         for invalid in [
             "rtsp://",
             "rtsp:///only-path",
@@ -335,11 +395,44 @@ mod tests {
             "rtp://127.0.0.1:0",
             "udp://user@239.5.5.5:1234",
             "rtp://239.5.5.5:1234/not-a-channel",
+            "srt://127.0.0.1",
+            "rist://127.0.0.1:0",
             "https://host.invalid/\nrest",
             "ftp://host.invalid/media",
             "dvd://1",
         ] {
             assert!(normalize_stream(invalid).is_none(), "accepted {invalid}");
+        }
+    }
+
+    #[test]
+    fn imports_asx_wpl_and_smil_references_in_order() {
+        let temp = tempfile::tempdir().unwrap();
+        for (extension, xml) in [
+            (
+                "ASX",
+                r#"<ASX><ENTRY><REF HREF="song.mid"/><REF HREF="mirror.mid"/></ENTRY><entry><ref href="https://example.org/a.flac"/></entry></ASX>"#,
+            ),
+            (
+                "wpl",
+                r#"<?wpl version="1.0"?><smil><head><meta name="ignored" content="x"/></head><body><seq><media src="song.mid"/><media src="https://example.org/a.flac"/></seq></body></smil>"#,
+            ),
+            (
+                "smil",
+                r#"<smil xmlns="http://www.w3.org/ns/SMIL"><body><seq><audio src="song.mid"/><video src="https://example.org/a.flac"/></seq></body></smil>"#,
+            ),
+        ] {
+            let path = temp.path().join(format!("set.{extension}"));
+            fs::write(&path, xml).unwrap();
+            let list = load(&path).unwrap();
+            assert_eq!(
+                list.files,
+                [
+                    temp.path().join("song.mid").to_string_lossy().into_owned(),
+                    "https://example.org/a.flac".into()
+                ],
+            );
+            assert_eq!(list.current, 0);
         }
     }
 

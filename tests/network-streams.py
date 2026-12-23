@@ -1,4 +1,4 @@
-"""Local-only UDP/RTP multicast, RTP/SDP, and optional RTSP playback smoke tests.
+"""Local-only multicast, RTP/SDP, and optional RTSP/RTMP/SRT smoke tests.
 
 Usage: python3 tests/network-streams.py target/debug/coffee [path/to/mediamtx]
 Requires FFmpeg with libx264. Multicast stays on the local loopback interface.
@@ -89,23 +89,29 @@ with tempfile.TemporaryDirectory(prefix="coffee-stream-smoke-") as name:
         check(str(sdp), "H.264 RTP from an SDP file")
 
     if mediamtx:
-        number = port(socket.SOCK_STREAM)
+        rtsp_port = port(socket.SOCK_STREAM)
+        rtmp_port = port(socket.SOCK_STREAM)
+        srt_port = port(socket.SOCK_DGRAM)
         config = root / "mediamtx.yml"
-        config.write_text(f"""rtspAddress: 127.0.0.1:{number}
+        config.write_text(f"""rtspAddress: 127.0.0.1:{rtsp_port}
 rtspTransports: [tcp]
-rtmp: false
+rtmpAddress: 127.0.0.1:{rtmp_port}
 hls: false
 webrtc: false
-srt: false
+srtAddress: 127.0.0.1:{srt_port}
 moq: false
 paths:
   camera:
 """)
         with process([mediamtx, config], root / "rtsp-server.log") as server:
-            wait_ready(lambda: accepts_connection("127.0.0.1", number), server, "RTSP server did not listen")
-            url = f"rtsp://127.0.0.1:{number}/camera"
+            wait_ready(lambda: accepts_connection("127.0.0.1", rtsp_port), server, "RTSP server did not listen")
+            url = f"rtsp://127.0.0.1:{rtsp_port}/camera"
             with process([*ffmpeg, *video, "-f", "rtsp", "-rtsp_transport", "tcp", url],
                          root / "rtsp-sender.log"):
                 wait_ready(lambda: "is publishing" in (root / "rtsp-server.log").read_text(),
                            server, "No camera feed was published")
                 check(url, "RTSP camera over TCP")
+                check(f"rtmp://127.0.0.1:{rtmp_port}/camera", "RTMP camera")
+                protocols = subprocess.check_output(["ffmpeg", "-hide_banner", "-protocols"], text=True).split()
+                if "srt" in protocols:
+                    check(f"srt://127.0.0.1:{srt_port}?streamid=read:camera", "SRT camera")

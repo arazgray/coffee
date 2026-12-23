@@ -93,7 +93,7 @@ pub fn is_local_svg(path: &Path) -> bool {
     path.is_absolute()
         && path
             .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("svg"))
+            .is_some_and(|s| s.eq_ignore_ascii_case("svg") || s.eq_ignore_ascii_case("svgz"))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -172,13 +172,15 @@ fn svg_render_size(size: usvg::Size) -> (tiny_skia::IntSize, f32) {
 /// Render a static SVG without relying on an optional FFmpeg SVG decoder.
 fn svg_preview(path: &Path) -> Result<NamedTempFile, String> {
     let error = |err: &dyn std::fmt::Display| format!("SVG: {err}");
-    if !path.metadata().map_err(|e| error(&e))?.is_file() {
-        return Err("SVG: not a regular file".into());
+    let mut source = crate::library::read_bounded(path, SVG_SOURCE_LIMIT).map_err(|e| error(&e))?;
+    if source.starts_with(&[0x1f, 0x8b]) {
+        let mut svg = Vec::new();
+        flate2::read::MultiGzDecoder::new(source.as_slice())
+            .take(SVG_SOURCE_LIMIT + 1)
+            .read_to_end(&mut svg)
+            .map_err(|e| error(&e))?;
+        source = svg;
     }
-    let mut source = Vec::new();
-    File::open(path)
-        .and_then(|file| file.take(SVG_SOURCE_LIMIT + 1).read_to_end(&mut source))
-        .map_err(|e| error(&e))?;
     if source.len() as u64 > SVG_SOURCE_LIMIT {
         return Err("SVG: exceeds the 16 MiB input limit".into());
     }
@@ -212,7 +214,8 @@ fn svg_preview(path: &Path) -> Result<NamedTempFile, String> {
         },
         ..Default::default()
     };
-    let tree = usvg::Tree::from_data(&source, &options).map_err(|e| error(&e))?;
+    let source = std::str::from_utf8(&source).map_err(|e| error(&e))?;
+    let tree = usvg::Tree::from_str(source, &options).map_err(|e| error(&e))?;
     let (size, scale) = svg_render_size(tree.size());
     let mut pixmap = tiny_skia::Pixmap::new(size.width(), size.height())
         .ok_or("SVG: could not allocate a preview")?;

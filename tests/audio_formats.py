@@ -1,6 +1,21 @@
 """Generate small local audio files without platform-specific encoders."""
 import math
 import struct
+import wave
+
+
+def write_rmi_and_cue(root):
+    events = b"\0\xc0\0\0\x90\x3c\x64\x60\x80\x3c\0\0\xff\x2f\0"
+    midi = (b"MThd" + struct.pack(">I3H", 6, 0, 1, 96)
+            + b"MTrk" + struct.pack(">I", len(events)) + events)
+    body = b"RMIDdata" + struct.pack("<I", len(midi)) + midi + bytes(len(midi) % 2)
+    (root / "one-note.rmi").write_bytes(b"RIFF" + struct.pack("<I", len(body)) + body)
+    with wave.open(str(root / "album.wav"), "wb") as out:
+        out.setparams((2, 2, 44100, 0, "NONE", "not compressed"))
+        out.writeframes(bytes(44100 * 2 * 2 * 2))
+    (root / "album.cue").write_text('FILE "album.wav" WAVE\n'
+                                     '  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n'
+                                     '  TRACK 02 AUDIO\n    INDEX 01 00:01:00\n', encoding="ascii")
 
 
 def write_dsd(root):

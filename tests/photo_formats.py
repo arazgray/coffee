@@ -1,7 +1,10 @@
-"""Generate small PSD, TIFF, SVG and CFA DNG files for the package smoke tests."""
+"""Generate small images for the package smoke tests."""
+import gzip
 from pathlib import Path
 import struct
 import sys
+import zipfile
+import zlib
 
 
 def write_psd(path, width, height):
@@ -21,6 +24,39 @@ def write_tiff(path, width, height):
     entries = b"".join(struct.pack("<HHII", *tag) for tag in tags)
     path.write_bytes(struct.pack("<2sHIH", b"II", 42, 8, len(tags)) + entries
                      + struct.pack("<IHHH", 0, 8, 8, 8) + pixels)
+
+
+def write_extended(root):
+    width, height = 32, 24
+    swatch = bytes([180, 80, 40])
+    svg = (b'<svg xmlns="http://www.w3.org/2000/svg" width="32" height="24">'
+           b'<rect width="32" height="24" fill="#b45028"/></svg>')
+    (root / "swatch.svgz").write_bytes(gzip.compress(svg))
+    rgba16 = struct.pack(">4H", *(v * 257 for v in [*swatch, 255]))
+    (root / "swatch.ff").write_bytes(b"farbfeld" + struct.pack(">II", width, height)
+                                     + rgba16 * width * height)
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    rows = (b"\0" + swatch * width) * height
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">2I5B", width, height, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+    for extension, entry in (
+        ("ora", "mergedimage.png"), ("kra", "mergedimage.png"),
+        ("procreate", "QuickLook/Thumbnail.png"),
+    ):
+        with zipfile.ZipFile(root / f"swatch.{extension}", "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(entry, png)
+
+    # PCX: 8-bit planar RGB, RLE-encoded scanlines.
+    header = bytearray(128)
+    header[:4] = bytes([10, 5, 1, 8])
+    struct.pack_into("<4H", header, 4, 0, 0, width - 1, height - 1)
+    header[65] = 3
+    struct.pack_into("<2H", header, 66, width, 1)
+    line = b"".join(bytes([0xc0 | width, value]) for value in swatch)
+    (root / "swatch.pcx").write_bytes(header + line * height)
 
 
 def write_dng(path, width=128, height=96, phase=0):

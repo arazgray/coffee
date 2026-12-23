@@ -29,7 +29,11 @@ pub fn local_path(input: &str) -> Option<&Path> {
         return None;
     }
     path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("mid") || ext.eq_ignore_ascii_case("midi"))
+        .is_some_and(|ext| {
+            ["mid", "midi", "rmi"]
+                .iter()
+                .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+        })
         .then_some(path)
 }
 
@@ -115,10 +119,33 @@ fn render_file(path: &Path, cancel: &AtomicBool) -> Rendered {
 }
 
 fn parse(bytes: &[u8], cancel: &AtomicBool) -> Result<Arc<MidiFile>, String> {
+    let bytes = midi_payload(bytes)?;
     validate(bytes, cancel)?;
     MidiFile::new(&mut &bytes[..])
         .map(Arc::new)
         .map_err(|error| format!("Invalid Standard MIDI file: {error}"))
+}
+
+fn midi_payload(bytes: &[u8]) -> Result<&[u8], String> {
+    if !bytes.starts_with(b"RIFF") {
+        return Ok(bytes);
+    }
+    let invalid = || "Invalid RIFF MIDI file.".to_owned();
+    let (riff, body) = bytes.split_at_checked(8).ok_or_else(invalid)?;
+    let size = u32::from_le_bytes(riff[4..].try_into().unwrap()) as usize;
+    let mut chunks = body
+        .get(..size)
+        .and_then(|body| body.strip_prefix(b"RMID"))
+        .ok_or_else(invalid)?;
+    while let Some((header, rest)) = chunks.split_at_checked(8) {
+        let size = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+        let (payload, remainder) = rest.split_at_checked(size).ok_or_else(invalid)?;
+        chunks = remainder.get((size & 1)..).ok_or_else(invalid)?;
+        if &header[..4] == b"data" {
+            return Ok(payload);
+        }
+    }
+    Err(invalid())
 }
 
 fn validate(bytes: &[u8], cancel: &AtomicBool) -> Result<(), String> {
@@ -313,6 +340,25 @@ mod tests {
         let mut bad_delta = ONE_NOTE.to_vec();
         bad_delta[22..27].copy_from_slice(&[0x81; 5]);
         assert!(parse(&bad_delta, &cancel).is_err());
+    }
+
+    #[test]
+    fn riff_midi_skips_padded_chunks_and_rejects_out_of_range_lengths() {
+        let mut body = b"RMIDjunk\x01\0\0\0Z\0data".to_vec();
+        body.extend((ONE_NOTE.len() as u32).to_le_bytes());
+        body.extend(ONE_NOTE);
+        if ONE_NOTE.len() % 2 != 0 {
+            body.push(0);
+        }
+        let mut riff = b"RIFF".to_vec();
+        riff.extend((body.len() as u32).to_le_bytes());
+        riff.extend(body);
+        let cancel = AtomicBool::new(false);
+        assert_eq!(midi_payload(&riff).unwrap(), ONE_NOTE);
+        assert!(parse(&riff, &cancel).is_ok());
+        assert!(parse(&riff[..riff.len() - 1], &cancel).is_err());
+        riff[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse(&riff, &cancel).is_err());
     }
 
     #[test]
