@@ -25,6 +25,8 @@ const MUTED: &str = "BDB0A6";
 const ACCENT: &str = "EDAA7B";
 const OPEN_LEFT: i32 = 10;
 const OPEN_WIDTH: i32 = 85;
+const TOP_HEIGHT: i32 = 44;
+const TOP_GAP: i32 = 4;
 const PLAYBACK_WIDTH: i32 = 312;
 const CONTROL_INSET: i32 = pixels(13);
 const SEEK_PREVIEW_WIDTH: i32 = 400;
@@ -367,6 +369,17 @@ impl Frame {
                 &dynamic_tip
             }
             Action::EditPhoto => "Edit photo",
+            Action::LivePhoto if v.live_playing => "Stop Live Photo",
+            Action::LivePhoto => "Play Live Photo",
+            Action::Menu(Menu::Slideshow) => "Slideshow",
+            Action::StopSlideshow => "Stop slideshow",
+            Action::Menu(Menu::Prepare) => "Smooth Playback",
+            Action::Resume(seconds) => {
+                dynamic_tip = format!("Resume from {}", time(*seconds));
+                &dynamic_tip
+            }
+            Action::StartOver => "Start over",
+            Action::Menu(Menu::Open) => "Open",
             Action::PhotoEdit(Edit::Tool(Tool::Crop)) => "Crop",
             Action::PhotoEdit(Edit::Undo) if cfg!(target_os = "macos") => "Undo · Cmd+Z",
             Action::PhotoEdit(Edit::Undo) => "Undo · Ctrl+Z",
@@ -1011,10 +1024,15 @@ pub fn draw(mut v: View<'_>) -> Frame {
             &shorten(&tags, (music_w / pixels(7)) as usize),
         );
     }
+    let bar = TopBar::new(v);
+    if v.controls_opacity > 0 || bar.pinned {
+        f.opacity = if bar.pinned { 255 } else { v.controls_opacity };
+        f.interactive = bar.pinned || v.controls_interactive;
+        top(&mut f, v, &bar);
+    }
     if v.controls_opacity > 0 {
         f.opacity = v.controls_opacity;
         f.interactive = v.controls_interactive;
-        top(&mut f, v);
         bottom(&mut f, v);
         if let Some(timeline) = v.timeline {
             timeline_preview(&mut f, timeline, v.chapters);
@@ -1022,34 +1040,9 @@ pub fn draw(mut v: View<'_>) -> Frame {
         if v.resize_grips {
             resize_grips(&mut f, w, h);
         }
-        if v.slideshow_playing {
-            photo_actions(&mut f, v);
-        }
-        if let Some(prepare) = v.prepare.filter(|prepare| prepare.suggested) {
-            let rect = prepare_anchor(v);
-            let busy = matches!(prepare.status, Some(Status::Running(..)));
-            f.labeled_button(
-                rect,
-                &shorten("Smooth Playback", ((rect.w - 10) / 6).max(8) as usize),
-                (None, (rect.w >= 145).then_some("ChevronDown")),
-                v,
-                (v.menu == Some(Menu::Prepare) || busy, true),
-                Action::Menu(Menu::Prepare),
-            );
-        }
-        f.opacity = 255;
-        f.interactive = true;
     }
-    if !v.slideshow_playing {
-        photo_actions(&mut f, v);
-    }
-    if let Some(seconds) = v.resume
-        && v.opening.is_none()
-        && v.menu.is_none()
-        && v.stream.is_none()
-    {
-        resume_button(&mut f, v, seconds);
-    }
+    f.opacity = 255;
+    f.interactive = true;
     if v.buffering && v.opening.is_none() && !empty && v.menu.is_none() {
         let status = if is_stream(&v.media.path) {
             "Buffering stream…"
@@ -1075,7 +1068,7 @@ pub fn draw(mut v: View<'_>) -> Frame {
     }
     if v.menu.is_none() && v.stream.is_none() && v.opening.is_none() {
         if let Some(failure) = v.failure {
-            failure_panel(&mut f, v, failure);
+            failure_panel(&mut f, v, failure, bar.height + 10);
         }
         if v.tooltips && v.timeline.is_none() {
             f.tooltip(v);
@@ -1086,10 +1079,10 @@ pub fn draw(mut v: View<'_>) -> Frame {
         f.panel_style = true;
         if menu == Menu::Prepare {
             if let Some(prepare) = v.prepare {
-                prepare_panel(&mut f, v, prepare);
+                prepare_panel(&mut f, v, prepare, &bar);
             }
         } else {
-            menu_panel(&mut f, v, menu);
+            menu_panel(&mut f, v, menu, &bar);
         }
         f.panel_style = false;
     }
@@ -1172,10 +1165,9 @@ fn bookmark_progress(mark: &Bookmark) -> String {
         )
 }
 
-fn failure_panel(f: &mut Frame, v: View<'_>, failure: FailureView<'_>) {
+fn failure_panel(f: &mut Frame, v: View<'_>, failure: FailureView<'_>, y: i32) {
     let width = (v.w - 20).min(pixels(471));
     let x = (v.w - width) / 2;
-    let y = 54;
     let limit = ((width - 38) / 7).max(7) as usize;
     let height = 96;
     f.rect(Rect::new(x, y, width, height), 9, LINE, 0);
@@ -1275,62 +1267,6 @@ fn loading_bar(f: &mut Frame, v: View<'_>, elapsed: Duration) {
     );
     let button = Rect::new(center - 40, y + 30, 80, 29);
     f.button(button, "Cancel", v, (false, true), Action::CancelOpen);
-}
-
-fn photo_actions(f: &mut Frame, v: View<'_>) {
-    if v.media.kind == Kind::Image && !v.slideshow_playing && v.opening.is_none() {
-        let y = if v.w < 190 { 131 } else { 57 };
-        if v.w >= 344 {
-            f.labeled_button(
-                Rect::new(13, y, 74, 32),
-                "Edit",
-                (Some("Pencil"), None),
-                v,
-                (false, true),
-                Action::EditPhoto,
-            );
-        } else {
-            let r = Rect::new(13, y, 34, 32);
-            f.rect(r, 6, PANEL, 0);
-            f.icon_button(r, "Pencil", v, false, true, Action::EditPhoto);
-        }
-    }
-    if (v.live_available && !v.slideshow_playing) || v.live_playing {
-        f.labeled_button(
-            Rect::new(v.w - 102, 57, 89, 32),
-            if v.live_playing { "Stop" } else { "LIVE" },
-            (Some("LivePhoto"), None),
-            v,
-            (v.live_playing, true),
-            Action::LivePhoto,
-        );
-    }
-    if v.photo_position.is_some() || v.slideshow_playing {
-        let rect = slideshow_anchor(v);
-        let compact = rect.w < 106;
-        f.labeled_button(
-            rect,
-            if v.slideshow_playing {
-                if compact { "Stop" } else { "Stop slideshow" }
-            } else {
-                "Slideshow"
-            },
-            (
-                (!compact).then_some(if v.slideshow_playing { "Pause" } else { "Play" }),
-                (!compact && !v.slideshow_playing).then_some("ChevronDown"),
-            ),
-            v,
-            (
-                v.slideshow_playing || v.menu.is_some_and(Menu::is_slideshow),
-                true,
-            ),
-            if v.slideshow_playing {
-                Action::StopSlideshow
-            } else {
-                Action::Menu(Menu::Slideshow)
-            },
-        );
-    }
 }
 
 fn photo_editor(f: &mut Frame, v: View<'_>, editor: &Editor) {
@@ -1547,33 +1483,15 @@ fn photo_editor(f: &mut Frame, v: View<'_>, editor: &Editor) {
     }
 }
 
-fn slideshow_anchor(v: View<'_>) -> Rect {
-    let beside_live = v.live_available && !v.slideshow_playing && v.w >= 234;
-    let edge = if beside_live { v.w - 110 } else { v.w - 13 };
-    let y = if v.live_available && !v.slideshow_playing && !beside_live {
-        94
-    } else {
-        57
-    };
-    let width = (edge - 10).min(137);
-    Rect::new(edge - width, y, width, 32)
-}
-
-fn prepare_anchor(v: View<'_>) -> Rect {
-    let edge = v.w - 13;
-    let width = (edge - 10).min(164);
-    Rect::new(edge - width, 57, width, 32)
-}
-
-fn prepare_panel(f: &mut Frame, v: View<'_>, prepare: PrepareView<'_>) {
+fn prepare_panel(f: &mut Frame, v: View<'_>, prepare: PrepareView<'_>, bar: &TopBar) {
     let width = (v.w - 20).min(pixels(380));
-    let x = v.w - width - 10;
+    let (x, y) = bar.panel_origin(v.w, width, TopAction::Prepare);
     let running = match prepare.status {
         Some(Status::Running(method, progress)) => Some((*method, *progress)),
         _ => None,
     };
     let base = pixels(if running.is_some() { 103 } else { 77 });
-    let panel_room = (v.h - bottom_height(v) - 51).max(base);
+    let panel_room = (v.h - bottom_height(v) - y - 4).max(base);
     let line_width = ((width - pixels(24)) / pixels(7)).max(8) as usize;
     let filename = &format!("MP4: {}", prepare.file_name);
     let destination = if prepare.in_cache {
@@ -1673,7 +1591,6 @@ fn prepare_panel(f: &mut Frame, v: View<'_>, prepare: PrepareView<'_>) {
         last.push('…');
     }
     let height = base + lines.len() as i32 * line_height;
-    let y = (prepare_anchor(v).y + 37).min((v.h - bottom_height(v) - height - 4).max(48));
     f.rect(Rect::new(x, y, width, height), pixels(9), LINE, 0);
     f.rect(
         Rect::new(x + 1, y + 1, width - 2, height - 2),
@@ -1789,44 +1706,6 @@ fn prepare_panel(f: &mut Frame, v: View<'_>, prepare: PrepareView<'_>) {
             Action::PrepareInCache,
         );
     }
-}
-
-fn resume_button(f: &mut Frame, v: View<'_>, seconds: f64) {
-    let mut available = v.w - 24;
-    let mut y = 57;
-    if v.prepare.is_some_and(|prepare| prepare.suggested) && v.controls_opacity > 0 {
-        let side_by_side = prepare_anchor(v).x - 18;
-        if side_by_side < 148 && v.h - bottom_height(v) >= 133 {
-            y = 96;
-        } else {
-            available = available.min(side_by_side);
-        }
-    }
-    if available < 60 {
-        return;
-    }
-    let stacked = available < 192;
-    let width = (available - if stacked { 0 } else { 94 }).min(176);
-    let action = Rect::new(12, y, width, 32);
-    let label = if width >= 150 {
-        format!("Resume from {}", time(seconds))
-    } else if width >= 108 {
-        format!("Resume {}", time(seconds))
-    } else {
-        "Resume".into()
-    };
-    f.button(action, &label, v, (true, true), Action::Resume(seconds));
-    f.button(
-        if stacked {
-            Rect::new(12, y + 36, width.min(92), 31)
-        } else {
-            Rect::new(12 + width + 4, y, 89, 32)
-        },
-        "Start over",
-        v,
-        (false, true),
-        Action::StartOver,
-    );
 }
 
 fn stream_panel(f: &mut Frame, v: View<'_>, stream: StreamView<'_>) {
@@ -1998,24 +1877,271 @@ fn resize_grips(f: &mut Frame, w: i32, h: i32) {
     }
 }
 
-fn top(f: &mut Frame, v: View<'_>) {
-    f.rect(Rect::new(0, 0, v.w, 44), 0, BAR, 9);
-    f.rect(Rect::new(0, 43, v.w, 1), 0, LINE, 0);
-    f.hit(Rect::new(0, 0, v.w, 44), Action::DragWindow);
-    f.labeled_button(
-        Rect::new(OPEN_LEFT, 7, OPEN_WIDTH, 30),
-        "Open",
-        (Some("FolderOpen"), Some("ChevronDown")),
-        v,
-        (false, true),
-        Action::Menu(Menu::Open),
-    );
-    let window_buttons = !v.fullscreen && !v.native_titlebar;
-    let right = if window_buttons { 100 } else { 8 };
-    let update = v
-        .update
-        .filter(|_| v.w - right - 164 >= OPEN_LEFT + OPEN_WIDTH + 6);
-    let right_room = if update.is_some() { 164 } else { 76 };
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TopAction {
+    Edit,
+    Live,
+    Slideshow,
+    Prepare,
+    Resume,
+    Restart,
+}
+
+impl TopAction {
+    fn width(self) -> i32 {
+        match self {
+            Self::Edit => 74,
+            Self::Live => 82,
+            Self::Slideshow => 137,
+            Self::Prepare => 148,
+            Self::Resume => 160,
+            Self::Restart => 88,
+        }
+    }
+
+    fn draw(self, f: &mut Frame, v: View<'_>, rect: Rect) {
+        let resume_label;
+        let (label, icon, chevron, active, action) = match self {
+            Self::Edit => ("Edit", Some("Pencil"), false, false, Action::EditPhoto),
+            Self::Live => (
+                if v.live_playing { "Stop" } else { "LIVE" },
+                Some(if v.live_playing {
+                    "Square"
+                } else {
+                    "LivePhoto"
+                }),
+                false,
+                v.live_playing,
+                Action::LivePhoto,
+            ),
+            Self::Slideshow => (
+                if v.slideshow_playing {
+                    "Stop slideshow"
+                } else {
+                    "Slideshow"
+                },
+                Some(if v.slideshow_playing {
+                    "Square"
+                } else {
+                    "Play"
+                }),
+                !v.slideshow_playing,
+                v.slideshow_playing || v.menu.is_some_and(Menu::is_slideshow),
+                if v.slideshow_playing {
+                    Action::StopSlideshow
+                } else {
+                    Action::Menu(Menu::Slideshow)
+                },
+            ),
+            Self::Prepare => (
+                "Smooth Playback",
+                None,
+                true,
+                v.menu == Some(Menu::Prepare)
+                    || v.prepare
+                        .is_some_and(|p| matches!(p.status, Some(Status::Running(..)))),
+                Action::Menu(Menu::Prepare),
+            ),
+            Self::Resume => {
+                let Some(seconds) = v.resume else { return };
+                resume_label = format!("Resume from {}", time(seconds));
+                (
+                    resume_label.as_str(),
+                    None,
+                    false,
+                    true,
+                    Action::Resume(seconds),
+                )
+            }
+            Self::Restart => (
+                "Start over",
+                Some("RotateCcw"),
+                false,
+                false,
+                Action::StartOver,
+            ),
+        };
+        if rect.w == 30 {
+            let icon = icon.unwrap_or(if self == Self::Prepare {
+                "SquarePlay"
+            } else {
+                "Play"
+            });
+            f.icon_button(rect, icon, v, active, true, action);
+        } else {
+            let icon = if self == Self::Restart { None } else { icon };
+            f.labeled_button(
+                rect,
+                label,
+                (icon, chevron.then_some("ChevronDown")),
+                v,
+                (active, true),
+                action,
+            );
+        }
+    }
+}
+
+struct TopBar {
+    open: Rect,
+    actions: [Option<(TopAction, Rect)>; 3],
+    right: i32,
+    title_end: i32,
+    height: i32,
+    window_size: i32,
+    update: bool,
+    about: bool,
+    shortcuts: bool,
+    pinned: bool,
+}
+
+impl TopBar {
+    fn new(v: View<'_>) -> Self {
+        let resume =
+            v.resume.is_some() && v.opening.is_none() && v.menu.is_none() && v.stream.is_none();
+        let prepare = v.prepare.is_some_and(|p| p.suggested);
+        let actions = if v.slideshow_playing {
+            [
+                v.live_playing.then_some(TopAction::Live),
+                Some(TopAction::Slideshow),
+                None,
+            ]
+        } else if v.live_playing {
+            [Some(TopAction::Live), None, None]
+        } else if v.media.kind == Kind::Image {
+            [
+                v.opening.is_none().then_some(TopAction::Edit),
+                v.live_available.then_some(TopAction::Live),
+                v.photo_position.is_some().then_some(TopAction::Slideshow),
+            ]
+        } else {
+            [
+                resume.then_some(TopAction::Resume),
+                resume.then_some(TopAction::Restart),
+                prepare.then_some(TopAction::Prepare),
+            ]
+        };
+        let count = actions.iter().flatten().count() as i32;
+        let gaps = (count - 1).max(0) * TOP_GAP;
+        let compact_width = count * 30 + gaps;
+        let labeled_width = actions
+            .iter()
+            .flatten()
+            .map(|action| action.width())
+            .sum::<i32>()
+            + gaps;
+        let window_size = if v.fullscreen || v.native_titlebar {
+            0
+        } else if v.w < 150 {
+            24
+        } else {
+            30
+        };
+        let right = v.w
+            - match window_size {
+                0 => 8,
+                24 => 80,
+                _ => 100,
+            };
+        let open_width = if right - OPEN_LEFT - OPEN_WIDTH - 6 >= compact_width {
+            OPEN_WIDTH
+        } else {
+            30
+        };
+        let left = OPEN_LEFT + open_width + 6;
+        let wrap = count > 0 && right - left < compact_width;
+        let spare = right
+            - left
+            - if wrap || count == 0 {
+                0
+            } else {
+                compact_width + 6
+            };
+        let shortcuts = spare >= 34;
+        let about = spare >= 67;
+        let update = v.update.is_some() && spare >= 164;
+        let end = right
+            - if update {
+                166
+            } else if about {
+                73
+            } else if shortcuts {
+                40
+            } else {
+                0
+            };
+        let labeled = !wrap && end - left >= labeled_width + if v.w > 370 { 118 } else { 0 };
+        let mut x = if wrap { v.w - 8 } else { end }
+            - if labeled {
+                labeled_width
+            } else {
+                compact_width
+            };
+        let y = if wrap { TOP_HEIGHT + 1 } else { 7 };
+        let title_end = if wrap { end } else { x };
+        let actions = actions.map(|action| {
+            action.map(|action| {
+                let w = if labeled { action.width() } else { 30 };
+                let rect = Rect::new(x, y, w, 30);
+                x += w + TOP_GAP;
+                (action, rect)
+            })
+        });
+        Self {
+            open: Rect::new(OPEN_LEFT, 7, open_width, 30),
+            actions,
+            right,
+            title_end,
+            height: if wrap { TOP_HEIGHT + 36 } else { TOP_HEIGHT },
+            window_size,
+            update,
+            about,
+            shortcuts,
+            pinned: resume || (v.live_playing && !v.slideshow_playing),
+        }
+    }
+
+    fn anchor(&self, action: TopAction) -> Option<Rect> {
+        self.actions
+            .iter()
+            .flatten()
+            .find_map(|&(item, rect)| (item == action).then_some(rect))
+    }
+
+    fn panel_origin(&self, window_width: i32, width: i32, action: TopAction) -> (i32, i32) {
+        let right = self
+            .anchor(action)
+            .map_or(window_width - 10, |rect| rect.x + rect.w);
+        (
+            (right - width).clamp(10, window_width - width - 10),
+            self.height + 4,
+        )
+    }
+}
+
+fn top(f: &mut Frame, v: View<'_>, bar: &TopBar) {
+    f.rect(Rect::new(0, 0, v.w, bar.height), 0, BAR, 9);
+    f.rect(Rect::new(0, bar.height - 1, v.w, 1), 0, LINE, 0);
+    f.hit(Rect::new(0, 0, v.w, bar.height), Action::DragWindow);
+    if bar.open.w == OPEN_WIDTH {
+        f.labeled_button(
+            bar.open,
+            "Open",
+            (Some("FolderOpen"), Some("ChevronDown")),
+            v,
+            (false, true),
+            Action::Menu(Menu::Open),
+        );
+    } else {
+        f.icon_button(
+            bar.open,
+            "FolderOpen",
+            v,
+            v.menu == Some(Menu::Open),
+            true,
+            Action::Menu(Menu::Open),
+        );
+    }
     if v.w > 370 {
         let tag = match v.media.kind {
             Kind::Empty => "NO MEDIA",
@@ -2025,45 +2151,55 @@ fn top(f: &mut Frame, v: View<'_>) {
             _ => "FILE",
         };
         let badge = Rect::new(
-            OPEN_LEFT + OPEN_WIDTH + 12,
+            bar.open.x + bar.open.w + 12,
             12,
             tag.chars().count() as i32 * 7 + 10,
             20,
         );
-        f.rect(badge, 4, "2C241E", 0);
-        f.text(badge.x + badge.w / 2, badge.y + 10, 9, 5, MUTED, true, tag);
-        let x = badge.x + badge.w + 10;
-        f.text(
-            x,
-            15,
-            12,
-            7,
-            TEXT,
-            false,
-            &shorten(
-                &v.media.title,
-                ((v.w - right - right_room - x) / 7).max(0) as usize,
-            ),
-        );
+        if badge.x + badge.w + 6 <= bar.title_end {
+            f.rect(badge, 4, "2C241E", 0);
+            f.text(badge.x + badge.w / 2, badge.y + 10, 9, 5, MUTED, true, tag);
+            let x = badge.x + badge.w + 10;
+            let chars = (bar.title_end - x - 6) / 7;
+            if chars >= 2 {
+                f.text(
+                    x,
+                    15,
+                    12,
+                    7,
+                    TEXT,
+                    false,
+                    &shorten(&v.media.title, chars as usize),
+                );
+            }
+        }
     }
-    if let Some(update) = update {
+    for &(action, rect) in bar.actions.iter().flatten() {
+        action.draw(f, v, rect);
+    }
+    if bar.update
+        && let Some(update) = v.update
+    {
         let text = update
             .progress
             .map_or_else(|| "Update".to_owned(), |percent| format!("↓ {percent}%"));
         f.button(
-            Rect::new(v.w - right - 161, 7, 85, 30),
+            Rect::new(bar.right - 161, 7, 85, 30),
             &text,
             v,
             (true, update.progress.is_none()),
             Action::Update,
         );
     }
-    for (offset, icon, menu) in [(67, "Info", Menu::About), (34, "Keyboard", Menu::Shortcuts)] {
-        if v.w - right - offset < OPEN_LEFT + OPEN_WIDTH + 6 {
+    for (show, offset, icon, menu) in [
+        (bar.about, 67, "Info", Menu::About),
+        (bar.shortcuts, 34, "Keyboard", Menu::Shortcuts),
+    ] {
+        if !show {
             continue;
         }
         f.icon_button(
-            Rect::new(v.w - right - offset, 7, 30, 30),
+            Rect::new(bar.right - offset, 7, 30, 30),
             icon,
             v,
             v.menu == Some(menu),
@@ -2071,14 +2207,14 @@ fn top(f: &mut Frame, v: View<'_>) {
             Action::Menu(menu),
         );
     }
-    if window_buttons {
+    if bar.window_size > 0 {
         for (offset, icon, action) in [
-            (93, "Minus", Action::Minimize),
-            (63, "Square", Action::Maximize),
-            (33, "X", Action::Quit),
+            (3, "Minus", Action::Minimize),
+            (2, "Square", Action::Maximize),
+            (1, "X", Action::Quit),
         ] {
             f.icon_button(
-                Rect::new(v.w - offset, 7, 30, 30),
+                Rect::new(v.w - 3 - offset * bar.window_size, 7, bar.window_size, 30),
                 icon,
                 v,
                 false,
@@ -2546,7 +2682,7 @@ fn seconds_label(seconds: u16) -> String {
     format!("{seconds} second{}", if seconds == 1 { "" } else { "s" })
 }
 
-fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
+fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu, bar: &TopBar) {
     let width = match menu {
         Menu::Open => (v.w - OPEN_LEFT - 10).min(pixels(212)),
         menu if menu.is_slideshow() => (v.w - 20).min(pixels(247)),
@@ -2563,10 +2699,7 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
     });
     let available = match menu {
         Menu::Context => v.h - 16 - header - footer,
-        menu if menu.is_slideshow() => {
-            v.h - bottom_height(v) - slideshow_anchor(v).y - 36 - header - footer
-        }
-        _ => v.h - bottom_height(v) - 48 - header - pixels(6) - footer,
+        _ => v.h - bottom_height(v) - bar.height - 4 - header - pixels(6) - footer,
     };
     let max_rows = (available / row_height).clamp(1, 12) as usize;
     let mut rows = Vec::new();
@@ -3081,14 +3214,8 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
     let end = (scroll + max_rows).min(total_rows);
     let height = (end - scroll) as i32 * row_height + header + footer;
     let (x, y) = match menu {
-        Menu::Open => (OPEN_LEFT, 48),
-        menu if menu.is_slideshow() => {
-            let anchor = slideshow_anchor(v);
-            (
-                (anchor.x + anchor.w - width).clamp(9, v.w - width - 9),
-                (anchor.y + anchor.h + 5).min((v.h - bottom_height(v) - height - 5).max(48)),
-            )
-        }
+        Menu::Open => (OPEN_LEFT, bar.height + 4),
+        menu if menu.is_slideshow() => bar.panel_origin(v.w, width, TopAction::Slideshow),
         Menu::Context => {
             let (x, y) = v.context_anchor.unwrap_or(v.mouse);
             (
@@ -3098,7 +3225,7 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu) {
         }
         _ => (
             v.w - width - pixels(10),
-            (v.h - bottom_height(v) - height - pixels(6)).max(48),
+            (v.h - bottom_height(v) - height - pixels(6)).max(bar.height + 4),
         ),
     };
     f.rect(Rect::new(x, y, width, height), pixels(9), LINE, 0);
@@ -3457,6 +3584,7 @@ mod tests {
                 .iter()
                 .find(|(_, target)| *target == action)
                 .unwrap();
+            assert!(r.y + r.h <= TOP_HEIGHT);
             assert_eq!(
                 frame.at(frame.layout.physical_point((r.x + r.w / 2, r.y + r.h / 2))),
                 action
@@ -3558,9 +3686,12 @@ mod tests {
                     Action::PhotoZoom(zoom)
                 );
             }
-            let anchor = slideshow_anchor(View { w, h, ..v });
+            let bar = TopBar::new(View { w, h, ..v });
+            let anchor = bar.anchor(TopAction::Slideshow).unwrap();
             assert_eq!(
-                frame.at(frame.layout.physical_point((anchor.x + 25, anchor.y + 12))),
+                frame.at(frame
+                    .layout
+                    .physical_point((anchor.x + anchor.w / 2, anchor.y + 15))),
                 Action::Menu(Menu::Slideshow)
             );
         }
@@ -3575,6 +3706,78 @@ mod tests {
         v.picking_file = true;
         let frame = draw(v);
         assert!(!frame.hits.iter().any(|(_, a)| *a == Action::StartSlideshow));
+    }
+
+    #[test]
+    fn media_actions_stay_inside_the_top_bar_without_overlapping() {
+        for kind in [Kind::Image, Kind::Video] {
+            let media = Media {
+                kind,
+                ..Default::default()
+            };
+            let mut v = video(&media);
+            if kind == Kind::Image {
+                v.photo_position = Some((0, 3));
+                v.live_available = true;
+            } else {
+                v.resume = Some(72.0);
+                v.prepare = Some(PrepareView {
+                    cached: true,
+                    legacy: false,
+                    playing: false,
+                    in_cache: false,
+                    suggested: true,
+                    file_name: "sample.mp4",
+                    status: None,
+                });
+            }
+            v.update = Some(UpdateView {
+                version: "2.0",
+                progress: None,
+            });
+            for native_titlebar in [false, true] {
+                v.native_titlebar = native_titlebar;
+                for width in [140, 320, 530, 1100] {
+                    v.w = width;
+                    let frame = draw(v);
+                    let (w, h) = frame.resolution();
+                    let bar = TopBar::new(View { w, h, ..v });
+                    assert_eq!(bar.actions.iter().flatten().count(), 3);
+                    if width == 1100 {
+                        assert_eq!(bar.height, TOP_HEIGHT);
+                    }
+                    for &(action, rect) in bar.actions.iter().flatten() {
+                        let expected = match action {
+                            TopAction::Edit => Action::EditPhoto,
+                            TopAction::Live => Action::LivePhoto,
+                            TopAction::Slideshow => Action::Menu(Menu::Slideshow),
+                            TopAction::Prepare => Action::Menu(Menu::Prepare),
+                            TopAction::Resume => Action::Resume(72.0),
+                            TopAction::Restart => Action::StartOver,
+                        };
+                        assert!(rect.x >= 0 && rect.x + rect.w <= w);
+                        assert!(rect.y + rect.h < bar.height);
+                        for point in [
+                            (rect.x + 2, rect.y + 2),
+                            (rect.x + rect.w - 2, rect.y + rect.h - 2),
+                        ] {
+                            assert_eq!(frame.at(frame.layout.physical_point(point)), expected);
+                        }
+                        for (other, target) in &frame.hits {
+                            if *target == expected || *target == Action::DragWindow {
+                                continue;
+                            }
+                            assert!(
+                                rect.x + rect.w <= other.x
+                                    || other.x + other.w <= rect.x
+                                    || rect.y + rect.h <= other.y
+                                    || other.y + other.h <= rect.y
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
