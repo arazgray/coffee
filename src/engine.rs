@@ -6,7 +6,6 @@ use std::{
     borrow::Cow,
     cell::{Cell, Ref, RefCell},
     ffi::{CStr, CString, c_char, c_int, c_void},
-    io::{BufWriter, Write},
     os::raw::c_double,
     path::{Path, PathBuf},
     ptr, slice,
@@ -141,6 +140,7 @@ struct Api {
     destroy: unsafe extern "C" fn(Handle),
     set_option_string: unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int,
     command: unsafe extern "C" fn(Handle, *const *const c_char) -> c_int,
+    command_string: unsafe extern "C" fn(Handle, *const c_char) -> c_int,
     command_async: unsafe extern "C" fn(Handle, u64, *const *const c_char) -> c_int,
     command_ret: unsafe extern "C" fn(Handle, *const *const c_char, *mut Node) -> c_int,
     get_property: unsafe extern "C" fn(Handle, *const c_char, c_int, *mut c_void) -> c_int,
@@ -191,6 +191,7 @@ impl Api {
                 destroy: symbol!("mpv_terminate_destroy"),
                 set_option_string: symbol!("mpv_set_option_string"),
                 command: symbol!("mpv_command"),
+                command_string: symbol!("mpv_command_string"),
                 command_async: symbol!("mpv_command_async"),
                 command_ret: symbol!("mpv_command_ret"),
                 get_property: symbol!("mpv_get_property"),
@@ -341,18 +342,40 @@ impl Engine {
         &self,
         files: impl Iterator<Item = &'a Path> + Clone,
     ) -> Result<(), String> {
-        // One libmpv round trip for a local album or queue. Don't put URLs
-        // or filenames the line-based format can't represent into the list.
+        // Batch direct loads, not a temporary playlist. mpv restricts stream
+        // protocols for items loaded through a playlist, including our
+        // in-memory photo source.
         if files.clone().nth(15).is_some()
-            && files.clone().all(|path| {
-                path.is_absolute()
-                    && path
-                        .to_str()
-                        .is_some_and(|line| line.trim() == line && !line.contains(['\r', '\n']))
-            })
-            && let Ok(list) = file_list(files.clone())
+            && files
+                .clone()
+                .all(|path| path.is_absolute() && path.to_str().is_some())
         {
-            return self.command(&["loadlist", &list.path().to_string_lossy(), "append"]);
+            let mut list = String::new();
+            for path in files {
+                if !list.is_empty() {
+                    list.push_str("; ");
+                }
+                list.push_str("raw loadfile \"");
+                for ch in path.to_str().unwrap().chars() {
+                    match ch {
+                        '"' | '\\' => {
+                            list.push('\\');
+                            list.push(ch);
+                        }
+                        '\n' => list.push_str("\\n"),
+                        '\r' => list.push_str("\\r"),
+                        _ => list.push(ch),
+                    }
+                }
+                list.push_str("\" append");
+            }
+            let list = CString::new(list).map_err(|_| "Invalid playlist filename")?;
+            let code = unsafe { (self.api.command_string)(self.handle, list.as_ptr()) };
+            return if code < 0 {
+                Err(self.api.error(code))
+            } else {
+                Ok(())
+            };
         }
         for path in files {
             self.command(&["loadfile", &path.to_string_lossy(), "append"])?;
@@ -978,20 +1001,6 @@ impl Engine {
             Err(error) => eprintln!("{error}"),
         }
     }
-}
-
-fn file_list<'a>(
-    files: impl Iterator<Item = &'a Path>,
-) -> std::io::Result<tempfile::NamedTempFile> {
-    let list = tempfile::Builder::new().suffix(".m3u").tempfile()?;
-    let mut out = BufWriter::new(list.as_file());
-    writeln!(out, "#EXTM3U")?;
-    for path in files {
-        writeln!(out, "{}", path.display())?;
-    }
-    out.flush()?;
-    drop(out);
-    Ok(list)
 }
 
 unsafe fn copy_snapshot(node: &Node, max_pixels: usize) -> Option<Snapshot> {

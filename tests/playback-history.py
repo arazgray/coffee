@@ -157,6 +157,37 @@ class Player:
              f"Resume did not seek to {seconds} and play")
 
 
+def check_cached_navigation(player, root):
+    album = root / "Album"
+    album.mkdir()
+    center = album / "09.png"
+    previous = album / "08.jpg"
+    following = album / '10 "café"; #${media-title} \\ test.jpg'
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360",
+                    "-frames:v", "1", "-threads", "1", previous], check=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=640x360",
+                    "-frames:v", "1", "-threads", "1", center], check=True)
+    paths = [previous if i == 8 else center if i == 9 else following if i == 10
+             else album / f"{i:02}.jpg" for i in range(20)]
+    for path in paths:
+        if not path.exists():
+            path.write_bytes(previous.read_bytes())
+
+    with player(center) as app:
+        wait(lambda: app.get("playlist-count") == len(paths), "Folder did not queue its photos")
+        assert [entry["filename"] for entry in app.get("playlist")] == list(map(str, paths))
+        # Give the background read-ahead time to cache the small neighboring fixtures.
+        time.sleep(.25)
+        for key, path in (("LEFT", previous), ("RIGHT", center), ("RIGHT", following)):
+            app.call("keypress", key)
+            wait(lambda: app.get("path") == str(path)
+                 and (app.get("stream-open-filename") or "").startswith("coffee-ram://")
+                 and app.get("time-pos") is not None
+                 and app.label("Edit")
+                 and not app.label("Retry"), f"Could not navigate to cached photo {path.name!r}")
+    print("Verified cached Previous and Next in a batched album, including a literal filename.")
+
+
 def check_slideshow(player, root, trace):
     trace.unlink(missing_ok=True)
     photos = root / "slides"
@@ -680,6 +711,7 @@ def main(executable, probe):
                 app.call("keypress", "l")
                 wait(lambda: app.label("02  next.mp4"), "The HUD did not show the appended file")
                 assert app.get("path") == str(a), "Adding interrupted the current video"
+            check_cached_navigation(player, root)
             check_slideshow(player, root, trace)
         finally:
             server.shutdown()
