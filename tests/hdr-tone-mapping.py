@@ -70,6 +70,21 @@ def max_delta(a, b):
     return max(abs(x - y) for p, q in zip(a, b) for x, y in zip(p, q))
 
 
+def wait_for_ramp(app, path, reference, tolerance):
+    # The LUT property can change before gpu-next has drawn with it.
+    actual = []
+
+    def presented():
+        actual[:] = sample(app, path)
+        return max_delta(actual, reference) <= tolerance
+
+    try:
+        wait(presented, "The new LUT did not reach the renderer")
+    except AssertionError as error:
+        raise AssertionError((actual, reference)) from error
+    return actual
+
+
 def hud_palette(app, path):
     app.call("screenshot-to-file", str(path), "window")
     with Image.open(path) as image:
@@ -217,8 +232,7 @@ def main(exe, probe, pq_clip=None):
                         wait(lambda: app.get("video-out-params/max-luma") == 10000
                              and app.get("video-out-params/max-fall") == 0 and app.get("lut"),
                              "Saturated PQ fixture did not activate the fallback curve")
-                        colors = sample(app, root / "saturated.png")
-                        same_ramp(colors, SATURATED_REFERENCE, 3)
+                        colors = wait_for_ramp(app, root / "saturated.png", SATURATED_REFERENCE, 3)
                         print("Saturated PQ (Coffee):", colors, flush=True)
 
                         # Exercise the bypass using a forced PQ swapchain; this
