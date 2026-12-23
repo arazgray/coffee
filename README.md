@@ -146,7 +146,7 @@ On Linux with libmpv 0.41, the [render test](tests/hdr-tone-mapping.py) checks t
 
 ## Performance
 
-In the Linux benchmark, Coffee 1.19 reached the first frame of a 1080p H.264 video in **0.97 s instead of 2.16 s** (55% less time). Opening a 1,000-item playlist fell from **604 ms to 29 ms**, and rotating a 12 MP photo took **70 ms instead of 145 ms**. These are medians against 1.18.1 on the same machine. The [full benchmark](docs/performance.md) covers startup, playback, navigation, and editing, including cases that stayed flat or got slower.
+In the Linux benchmark, Coffee 1.19 reached the first frame of a 1080p H.264 video in **0.92 s instead of 2.24 s** (59% less time). Opening a 1,000-item playlist fell from **838 ms to 30 ms**, and rotating a 12 MP photo took **66 ms instead of 143 ms**. These are medians against 1.18.1 on the same machine. The [full benchmark](docs/performance.md) covers startup, playback, navigation, and editing, including cases that stayed flat or got slower.
 
 ## Artwork and license
 
