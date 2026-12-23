@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from urllib.request import urlopen
 
@@ -19,7 +20,9 @@ def smoke(binary, media, *labels, preload=False):
     args = [binary, "--smoke-test", *(["--preload"] if preload else []), media.resolve()]
     test = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=40)
     output = test.stdout.decode("utf-8", errors="replace")
-    print(output, end="")
+    # GitHub's redirected Windows stdout may use CP1252. Keep the UTF-8
+    # decoder log (including mpv's track marker) intact in the CI output.
+    sys.stdout.buffer.write(output.encode("utf-8"))
     assert test.returncode == 0, (media, test.returncode)
     for label in labels:
         assert label in output, (media, label)
