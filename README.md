@@ -1,10 +1,10 @@
 <p align="center">
   <img src="assets/coffee.png" alt="Coffee logo" width="96">
   <h1 align="center" style="display:inline">Coffee</h1>
-  <strong>Everything you love to play, in one place</strong>
 </p>
 
 <p align="center">
+  <strong>Everything you love to play, in one place</strong><br>
   <strong>Stupidly fast, highly optimized, and built for Linux, macOS, and Windows.</strong><br>
   A native media player for video, music, and photos, built with Rust, libmpv, and FFmpeg.
 </p>
