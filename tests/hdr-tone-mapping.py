@@ -121,10 +121,14 @@ def main(exe, probe, pq_clip=None):
                 containers[label] = path
         ipc, overlay = root / "mpv.sock", root / "overlay"
         env = {
-            **os.environ, "XDG_STATE_HOME": str(root / "state"),
+            **os.environ, "XDG_RUNTIME_DIR": name, "XDG_STATE_HOME": str(root / "state"),
             "XDG_CONFIG_HOME": str(root / "config"), "COFFEE_LIBMPV": probe,
             "COFFEE_TEST_IPC": str(ipc), "COFFEE_TEST_OSD": str(overlay),
         }
+        # Use a private Coffee owner without disconnecting the display from
+        # a real Wayland session (relative sockets otherwise use the temp dir).
+        if (display := os.environ.get("WAYLAND_DISPLAY")) and not Path(display).is_absolute():
+            env["WAYLAND_DISPLAY"] = str(Path(os.environ["XDG_RUNTIME_DIR"]) / display)
         with (root / "coffee.log").open("w+") as log:
             proc = subprocess.Popen([exe, pq], env=env, stdout=log, stderr=subprocess.STDOUT)
             try:

@@ -60,12 +60,18 @@ pub struct PhotoFolder {
 impl PhotoFolder {
     pub fn scan(file: &str) -> Option<Self> {
         let file = PathBuf::from(library::normalize(file)?);
-        if !file.is_absolute() {
-            return None;
-        }
+        let mut folder = Self::open_directory(file.parent()?).ok()?;
+        folder.select(&file).then_some(folder)
+    }
+
+    pub fn open_directory(directory: &Path) -> Result<Self, String> {
+        let directory = std::path::absolute(directory).map_err(|error| error.to_string())?;
         let mut files = Vec::new();
         let mut clips = HashMap::<_, Vec<_>>::new();
-        for entry in fs::read_dir(file.parent()?).ok()?.flatten() {
+        for entry in fs::read_dir(&directory)
+            .map_err(|error| format!("Couldn’t read the gallery folder: {error}"))?
+            .flatten()
+        {
             let name = entry.file_name();
             let name = Path::new(&name);
             let image = image_path(&name.to_string_lossy());
@@ -92,12 +98,14 @@ impl PhotoFolder {
             }
         }
         files.sort_unstable_by(|a, b| natural_order(&name(a), &name(b)));
-        let mut folder = Self {
+        if files.is_empty() {
+            return Err("This folder doesn’t contain any supported photos.".into());
+        }
+        Ok(Self {
             files,
             index: 0,
             clips,
-        };
-        folder.select(&file).then_some(folder)
+        })
     }
 
     pub fn select(&mut self, file: &Path) -> bool {
@@ -145,19 +153,32 @@ impl PhotoFolder {
             .map(PathBuf::as_path)
     }
 
-    pub fn preload_paths(&self, direction: i32) -> Vec<PathBuf> {
+    pub fn preload_paths(&self, direction: i32, gallery: bool) -> Vec<PathBuf> {
         let step = if direction < 0 { -1 } else { 1 };
-        let neighborhood = (1..=5)
+        let radius = if gallery { 3 } else { 5 };
+        let neighborhood = (1..=radius)
             .flat_map(|distance| [step * distance, -step * distance])
             .filter_map(|offset| self.index.checked_add_signed(offset))
             .filter(|&i| i < self.files.len())
             .collect::<Vec<_>>();
         // The current still was just read. Get the two likely next clicks
         // off disk before refilling its private copy or warming Live clips.
+        // In the gallery, prioritize all six stills over the optional clips.
         let mut paths = Vec::with_capacity(neighborhood.len() * 2 + 2);
-        paths.extend(neighborhood.iter().take(2).map(|&i| self.files[i].clone()));
+        let photos_first = if gallery { neighborhood.len() } else { 2 };
+        paths.extend(
+            neighborhood
+                .iter()
+                .take(photos_first)
+                .map(|&i| self.files[i].clone()),
+        );
         paths.extend(self.live_clip().map(Path::to_path_buf));
-        paths.extend(neighborhood.iter().skip(2).map(|&i| self.files[i].clone()));
+        paths.extend(
+            neighborhood
+                .iter()
+                .skip(photos_first)
+                .map(|&i| self.files[i].clone()),
+        );
         paths.push(self.files[self.index].clone());
         paths.extend(
             neighborhood
@@ -237,22 +258,47 @@ mod tests {
             fs::write(dir.join(format!("Shot {i}.MOV")), []).unwrap();
         }
         let mut folder = PhotoFolder::scan(dir.join("Shot 7.jpg").to_str().unwrap()).unwrap();
-        let paths = folder.preload_paths(1);
+        let paths = folder.preload_paths(1, false);
         assert_eq!(paths.len(), 22);
         assert_eq!(paths[0], dir.join("Shot 8.jpg"));
         assert_eq!(paths[1], dir.join("Shot 6.jpg"));
         assert_eq!(paths[2], dir.join("Shot 7.MOV"));
-        assert_eq!(folder.preload_paths(-1)[0], dir.join("Shot 6.jpg"));
+        assert_eq!(folder.preload_paths(-1, false)[0], dir.join("Shot 6.jpg"));
         for i in 0..15 {
             let expected = (2..=12).contains(&i);
             assert_eq!(paths.contains(&dir.join(format!("Shot {i}.jpg"))), expected);
             assert_eq!(paths.contains(&dir.join(format!("Shot {i}.MOV"))), expected);
         }
         assert!(folder.select(&dir.join("Shot 0.jpg")));
-        assert_eq!(folder.preload_paths(1).len(), 12);
+        assert_eq!(folder.preload_paths(1, false).len(), 12);
         assert_eq!(folder.next_slide(), Some(dir.join("Shot 1.jpg").as_path()));
         assert!(folder.select(&dir.join("Shot 14.jpg")));
         assert_eq!(folder.next_slide(), Some(dir.join("Shot 0.jpg").as_path()));
+    }
+
+    #[test]
+    fn reads_three_originals_on_each_side_before_the_gallery_live_clips() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..9 {
+            fs::write(dir.path().join(format!("Shot {i}.jpg")), []).unwrap();
+            fs::write(dir.path().join(format!("Shot {i}.mov")), []).unwrap();
+        }
+        let folder = PhotoFolder::scan(dir.path().join("Shot 4.jpg").to_str().unwrap()).unwrap();
+        let paths = folder.preload_paths(-1, true);
+        assert_eq!(
+            paths[..7],
+            [
+                "Shot 3.jpg",
+                "Shot 5.jpg",
+                "Shot 2.jpg",
+                "Shot 6.jpg",
+                "Shot 1.jpg",
+                "Shot 7.jpg",
+                "Shot 4.mov",
+            ]
+            .map(|name| dir.path().join(name))
+        );
+        assert_eq!(paths.len(), 14);
     }
 
     #[test]

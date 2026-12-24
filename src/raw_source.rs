@@ -66,7 +66,7 @@ unsafe extern "C" fn progress(data: Handle, _: c_int, _: c_int, _: c_int) -> c_i
     unsafe { i32::from((*data.cast::<AtomicBool>()).load(Relaxed)) }
 }
 
-pub fn develop(path: &Path, stop: &AtomicBool) -> Result<Output, String> {
+pub fn develop(path: &Path, stop: &AtomicBool, preview_first: bool) -> Result<Output, String> {
     // A rapid album scan must not start multiple large demosaics at once.
     let _slot = DECODER.lock().map_err(|_| "RAW decoder unavailable.")?;
     let active = || {
@@ -155,6 +155,18 @@ pub fn develop(path: &Path, stop: &AtomicBool) -> Result<Output, String> {
             unsafe extern "C" fn(Handle, *const u16) -> c_int
         );
         check(unsafe { open(handle, filename.as_ptr()) })?;
+    }
+
+    if preview_first {
+        active()?;
+        if let Ok(file) = check(unsafe { thumbnail(handle) })
+            .and_then(|()| write_image(preview, handle, free, stop))
+        {
+            return Ok(Output {
+                file,
+                mode: "Embedded preview",
+            });
+        }
     }
 
     let limits = |w: c_int, h: c_int| {

@@ -30,7 +30,7 @@ pub struct Job {
 }
 
 impl Job {
-    pub fn start(path: PathBuf, raw: bool) -> Result<Self, String> {
+    pub fn start(path: PathBuf, raw: bool, preview_raw: bool) -> Result<Self, String> {
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = cancelled.clone();
         let (send, result) = mpsc::channel();
@@ -38,7 +38,7 @@ impl Job {
             .name("coffee-photo-decode".into())
             .spawn(move || {
                 let result = if raw {
-                    crate::raw_source::develop(&path, &stop).map(|out| Prepared {
+                    crate::raw_source::develop(&path, &stop, preview_raw).map(|out| Prepared {
                         file: Some(out.file),
                         raw_mode: Some(out.mode),
                     })

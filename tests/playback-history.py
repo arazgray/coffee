@@ -469,6 +469,7 @@ def check_motion_photos(player, root, clip):
                 expected = playing_path == str(iphone_clip) if name == "iPhone.heic" else playing_path.startswith("coffee-ram://motion/")
                 return expected and app.label("Stop") and app.get("video-params")
             wait(playing, f"{name}: motion clip didn't play")
+            assert app.label("Fit") and app.label("Fill"), f"{name}: switched out of photo mode"
             if name == "Pixel.jpg":
                 app.click("Stop")
             wait(lambda: app.get("path") == str(photo) and app.get("playlist-count") == count,
@@ -478,7 +479,162 @@ def check_motion_photos(player, root, clip):
         with player(photo, wait_for_media=False) as app:
             wait(lambda: app.label("Edit"), "ordinary still didn't open")
             assert not app.label("LIVE"), "invalid metadata displayed a Live button"
-    print("Verified top-left Live controls, Pixel, legacy Pixel, Samsung, HEIC Motion Photos, and iPhone sidecars.")
+    print("Verified Pixel, legacy Pixel, Samsung, HEIC Motion Photos, and iPhone sidecars without leaving photo mode.")
+
+
+def check_picture_settings(player, root, preview):
+    folder = root / "picture settings"
+    folder.mkdir()
+    photo = folder / "Neutral.ppm"
+    photo.write_bytes(b"P6\n240 160\n255\n" + (bytes((72, 72, 72)) * 100 +
+                                               bytes((160, 160, 160)) * 140) * 160)
+    video = folder / "Neutral.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-loop", "1", "-i", photo,
+                    "-t", "3", "-c:v", "mpeg4", "-threads", "1", video], check=True)
+    saved = root / "config/coffee/picture.json"
+    screenshot = folder / "sample.png"
+
+    def sample(app):
+        def captured():
+            try:
+                app.call("screenshot-to-file", str(screenshot), "video")
+                return True
+            except AssertionError:
+                return False  # The photo HUD can arrive before the first frame.
+
+        wait(captured, "The picture-settings fixture did not present a frame")
+        pixels = subprocess.check_output(["ffmpeg", "-v", "error", "-i", screenshot,
+                                          "-pix_fmt", "rgb24", "-threads", "1", "-f", "rawvideo", "-"])
+        return [pixels[(80 * 240 + x) * 3] for x in (60, 180)]
+
+    def increase(app, label):
+        match = wait(lambda: app.label(label), f"Missing picture control: {label}")
+        width = int(app.ass().splitlines()[0].split()[0])
+        app.click_pos(width - 40, int(match[2]))
+        wait(lambda: app.get(label.lower()) == 5, f"{label} did not increase")
+
+    def editor_pixel(app):
+        preview.unlink(missing_ok=True)
+        app.click("Edit")
+        wait(preview.is_file, "The editor did not capture a photo")
+        return preview.read_text().splitlines()[1]
+
+    with player(photo) as app:
+        wait(lambda: app.label("Edit"), "Photo didn't open")
+        baseline = sample(app)
+        neutral_editor = editor_pixel(app)
+        app.click("Discard")
+        wait(lambda: app.label("Edit"), "The unmodified editor did not close")
+        app.call("keypress", "p")
+        increase(app, "Brightness")
+        brighter = sample(app)
+        assert all(before + 3 < after for before, after in zip(baseline, brighter)), (baseline, brighter)
+        assert app.get("contrast") == 0
+        increase(app, "Contrast")
+        contrasted = sample(app)
+        assert contrasted[1] - contrasted[0] > brighter[1] - brighter[0], (brighter, contrasted)
+        assert app.get("brightness") == 5
+        assert json.loads(saved.read_text()) == {"brightness": 5, "contrast": 5}
+
+        app.call("keypress", "ESC")
+        captured = editor_pixel(app)
+        assert captured == neutral_editor, (neutral_editor, captured)
+        assert app.get("brightness") == app.get("contrast") == 5
+
+    with player(video) as app:
+        assert app.get("brightness") == app.get("contrast") == 5
+        app.set("pause", True)
+        adjusted = sample(app)
+        app.call("keypress", "p")
+        app.click("Reset Picture")
+        wait(lambda: app.get("brightness") == app.get("contrast") == 0, "Reset Picture did not return to zero")
+        wait(lambda: json.loads(saved.read_text()) == {"brightness": 0, "contrast": 0},
+             "The reset was not saved")
+        reset = sample(app)
+        assert adjusted[1] - reset[1] > 3, (adjusted, reset)
+    print("Verified live brightness and contrast on photos and video, neutral photo-editor capture, persistence, and reset.")
+
+
+def check_gallery(player, root, clip, trace, picker_trace):
+    album = root / "Gallery folder"
+    album.mkdir()
+    for i in range(1, 19):
+        color = (200, 42, 32) if i % 2 else (12, 64, 215)
+        w, h = (1320, 740) if i <= 7 else (240, 140)
+        pixels = bytes(color) * (w * h)
+        if i == 2:
+            # Fine texture that used to shimmer in the separate fitted bitmap.
+            rows = [bytes(color + (30, 55, 130)) * (w // 2),
+                    bytes((30, 55, 130) + color) * (w // 2)]
+            pixels = b"".join(rows) * (h // 2)
+        (album / f"s{i}.ppm").write_bytes(f"P6\n{w} {h}\n255\n".encode() + pixels)
+    (album / "s19.svg").write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="140">'
+        '<rect width="240" height="140" fill="green"/></svg>')
+    (album / "ignore.txt").write_text("Not a photo")
+    video = album / "s1.mov"
+    subprocess.run(["ffmpeg", "-v", "error", "-i", clip, "-t", "1.5",
+                    "-c", "copy", video], check=True)
+    with player(locate=album) as app:
+        app.click("Open")
+        app.click("Open Folder as Gallery")
+        wait(picker_trace.is_file, "Open Folder as Gallery did not ask for a directory")
+        assert "--getexistingdirectory" in picker_trace.read_text()
+
+    trace.unlink(missing_ok=True)
+    with player("--gallery", album) as app:
+        wait(lambda: app.label("Gallery · 1 / 19"), "Gallery background pass did not finish")
+        assert app.get("path") == str(album / "s1.ppm")
+        assert [Path(item["filename"]).name for item in app.get("playlist")] == [
+            *(f"s{i}.ppm" for i in range(1, 19)), "s19.svg"]
+        wait(lambda: trace.exists() and re.search(r"^6 add [1-9]\d*$", trace.read_text(), re.M),
+             "The filmstrip did not draw thumbnail pixels")
+        assert int(app.label("Fit")[2]) > int(app.label("Gallery · 1 / 19")[2]), (
+            "The filmstrip must sit above the photo navigation bar")
+        ratio = app.get("video-margin-ratio-bottom")
+        assert ratio > 0
+        dims = app.get("osd-dimensions")
+        edge = round(dims["h"] * (1 - ratio))
+        app.drag(dims["w"] // 2, edge + 5, dims["w"] // 2, edge - 42)
+        wait(lambda: app.get("video-margin-ratio-bottom") > ratio + .04, "The filmstrip did not resize")
+        ratio = app.get("video-margin-ratio-bottom")
+
+        wait(lambda: app.label("LIVE"), "Gallery didn’t find the photo’s Live clip")
+        app.click("LIVE")
+        wait(lambda: app.get("path") == str(video) and app.label("Stop"), "Gallery Live did not play")
+        assert app.label("Fit") and app.label("Gallery · 1 / 19")
+        assert app.get("video-margin-ratio-bottom") == ratio
+        app.click("Stop")
+        wait(lambda: app.get("path") == str(album / "s1.ppm") and app.get("playlist-count") == 19,
+             "Gallery Live didn’t return to the selected still")
+
+        app.click("s2.ppm")
+        wait(lambda: app.get("path") == str(album / "s2.ppm") and app.label("Gallery · 2 / 19"),
+             "Clicking a thumbnail did not open the original photo")
+        wait(lambda: app.get("video-out-params/w") == 1320 and app.get("video-out-params/h") == 740,
+             "The player did not render the original photo dimensions")
+        assert f"cached {album / 's2.ppm'}\n" in trace.read_text(), (
+            "The foreground renderer did not receive the prefetched original")
+        app.call("keypress", "RIGHT")
+        wait(lambda: app.label("Gallery · 3 / 19"), "Arrow navigation didn’t update the gallery")
+        app.call("keypress", "LEFT")
+        wait(lambda: app.label("Gallery · 2 / 19"), "Previous didn’t restore the original")
+        app.call("keypress", "RIGHT")
+        wait(lambda: app.label("Gallery · 3 / 19"), "Next didn’t restore the original")
+
+        app.call("mouse", dims["w"] // 2, round(dims["h"] * (1 - ratio)) + 25)
+        app.call("keypress", "WHEEL_DOWN")
+        wait(lambda: not app.label("s1.ppm"), "Scrolling didn’t move the filmstrip")
+        assert app.get("path") == str(album / "s3.ppm"), "Scrolling changed the active photo"
+        app.call("mouse", dims["w"] // 2, 100)
+        app.call("keypress", "MBTN_RIGHT")
+        wait(lambda: app.label("Open With") and app.label("Edit Photo"), "Photo actions are missing")
+        app.call("keypress", "ESC")
+        app.call("playlist-play-index", 3)
+        wait(lambda: app.label("Gallery · 4 / 19"), "Gallery didn’t select the fourth photo")
+        assert not re.search(r"^[78] add$", trace.read_text(), re.M), (
+            "Gallery switching showed a separate bitmap instead of the native render")
+    print("Verified gallery navigation from prefetched originals without a placeholder, filmstrip resizing and scrolling, and Live playback.")
 
 
 def check_video_crop(player, root, preview):
@@ -491,7 +647,7 @@ def check_video_crop(player, root, preview):
     with player(source, locate=output) as app:
         app.set("pause", True)
         app.click_pos(145, 145, 2)
-        app.click("Crop video…")
+        app.click("Crop Video")
         wait(preview.is_file, "Video crop preview did not open")
         x, y, w, h = map(int, preview.read_text().splitlines()[0].split())
         l, t, r, b = w // 4, h // 4, w * 3 // 4, h * 3 // 4
@@ -528,8 +684,8 @@ def main(executable, probe):
     # libmpv IPC needs a short pathname, independently of the workspace path.
     with tempfile.TemporaryDirectory(prefix="coffee-history-") as name:
         root = Path(name)
-        ipc, overlay, trace, preview = (root / name for name in
-                                        ("mpv.sock", "overlay", "transitions", "editor"))
+        ipc, overlay, trace, preview, gallery_trace, picker_trace = (root / name for name in
+            ("mpv.sock", "overlay", "transitions", "editor", "gallery", "directory-picker"))
         state = root / "state"
         saved = state / "coffee" / "playback-history.json"
         config = {"XDG_RUNTIME_DIR": name, "XDG_STATE_HOME": str(state),
@@ -538,6 +694,8 @@ def main(executable, probe):
                    "XDG_CACHE_HOME": str(root / "cache"),
                    "COFFEE_TEST_IPC": str(ipc), "COFFEE_TEST_OSD": str(overlay),
                    "COFFEE_TEST_PHOTO_TRANSITIONS": str(trace),
+                   "COFFEE_TEST_GALLERY": str(gallery_trace),
+                   "COFFEE_TEST_PICKER_TRACE": str(picker_trace),
                    "COFFEE_TEST_PHOTO_EDITOR": str(preview)}
         a, b, c, remember, recover = (root / entry for entry in
                                       ("Local clip.mp4", "remote.mp4", "next.mp4", "Remember.mp4", "recover.mp4"))
@@ -570,7 +728,15 @@ def main(executable, probe):
         interrupted = host + "/interrupted.mp4"
         renamed = root / "Renamed.mp4"
         picker = root / "kdialog"
-        picker.write_text('#!/bin/sh\nprintf "%s\\n" "$COFFEE_TEST_LOCATED"\n')
+        picker.write_text('''#!/bin/sh
+for arg do
+    if [ "$arg" = "--getexistingdirectory" ]; then
+        printf '%s\\n' "$@" > "$COFFEE_TEST_PICKER_TRACE"
+        exit 1
+    fi
+done
+printf '%s\\n' "$COFFEE_TEST_LOCATED"
+''')
         picker.chmod(0o755)
 
         @contextmanager
@@ -622,7 +788,9 @@ def main(executable, probe):
         try:
             check_repeat(player, a, root)
             check_photo_editor(player, root, preview)
+            check_picture_settings(player, root, preview)
             check_motion_photos(player, root, a)
+            check_gallery(player, root, a, gallery_trace, picker_trace)
             check_video_crop(player, root, preview)
             if os.environ.get("COFFEE_TEST_FEATURES_ONLY") == "1":
                 return
@@ -743,9 +911,9 @@ def main(executable, probe):
 
             try:
                 with player(stall, c, wait_for_media=False) as app:
-                    wait(lambda: app.label("Loading media…"), "A slow stream did not show the loading panel")
+                    wait(lambda: app.label("Loading media"), "A slow stream did not show the loading panel")
                     app.click("Cancel")
-                    wait(lambda: app.get("idle-active") and not app.label("Loading media…"),
+                    wait(lambda: app.get("idle-active") and not app.label("Loading media"),
                          "Cancel did not return to the idle player")
                     assert [entry["filename"] for entry in app.get("playlist")] == [stall, str(c)]
             finally:
@@ -764,7 +932,7 @@ def main(executable, probe):
                     return None
 
             with player(slow, wait_for_media=False) as app:
-                loading = "Loading media…"
+                loading = "Loading media"
                 assert app.label(loading), "Opening a local file showed the empty screen first"
                 first_frame = app.ass()
                 assert not any(app.label(label) for label in ("Open Files", "Open Streams", "Coffee"))
@@ -778,12 +946,12 @@ def main(executable, probe):
 
             with player(root / "missing.mp4", wait_for_media=False) as app:
                 wait(lambda: app.label("Open Files") and app.label("Open Streams")
-                     and not app.label("Loading media…") and app.label("Locate file…"),
+                     and not app.label("Loading media") and app.label("Locate File"),
                      "A failed open did not return to the empty player")
             missing = root / "missing-queue-item.mp4"
             with player(a, missing, c) as app:
                 app.call("playlist-play-index", 1)
-                wait(lambda: app.label("Locate file…") and app.label("Skip"),
+                wait(lambda: app.label("Locate File") and app.label("Skip"),
                      "Missing queue item had no recovery actions")
                 app.click("Skip")
                 wait(lambda: app.get("path") == str(c) and not app.label("Skip"),
@@ -791,7 +959,7 @@ def main(executable, probe):
                 assert [entry["filename"] for entry in app.get("playlist")] == [str(a), str(c)]
             with player(c) as app:
                 app.call("keypress", "p")
-                app.click("Smooth Playback…")
+                app.click("Smooth Playback")
                 app.click("Use cache")
                 app.click("Play prepared")
                 wait(lambda: (app.get("current-tracks/video/title") or "").startswith("Coffee"),

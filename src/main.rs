@@ -5,6 +5,7 @@ mod crop;
 mod engine;
 mod extended_photo;
 mod fonts;
+mod gallery;
 mod gpu;
 mod hdr_photo;
 mod heif_source;
@@ -17,6 +18,7 @@ mod motion_photo;
 mod photo_edit;
 mod photo_transition;
 mod photos;
+mod picture;
 mod platform;
 mod preload;
 mod prepare;
@@ -58,6 +60,7 @@ use ui::{Action, Frame, Menu, View};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Picker {
     Files,
+    Gallery,
     Add,
     SlideshowMusic,
     Subtitles,
@@ -75,6 +78,7 @@ enum Input {
     #[cfg(target_os = "macos")]
     Quit,
     Picked(Picker, Result<Vec<String>, String>),
+    PhotoAppOpened(Result<(), String>),
     PhotoSaved(Option<i64>, Result<photo_edit::SavedCopy, String>),
     PhotoCopied(Option<arboard::Clipboard>, Result<(), String>),
     VideoCropReady(i64, Result<video_crop::Plan, String>),
@@ -174,7 +178,6 @@ impl Timings {
 struct LivePreview {
     photo_id: i64,
     clip_id: i64,
-    title: String,
 }
 
 const SLIDE_CONTROLS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -405,6 +408,7 @@ struct App {
     frame: Option<Frame>,
     menu: Option<Menu>,
     context_anchor: Option<(i32, i32)>,
+    context_gallery_photo: Option<usize>,
     scroll: usize,
     hdr: Hdr,
     mapping: tone_mapping::Controls,
@@ -414,6 +418,7 @@ struct App {
     decoder: DecodeChoice,
     render_mode: RenderMode,
     fast_render: bool,
+    picture: picture::Settings,
     quality: &'static str,
     toast: (String, Instant),
     hovered: Instant,
@@ -455,8 +460,11 @@ struct App {
     slideshow_settings: slideshow::Settings,
     slideshow_music: Option<String>,
     photos: Option<PhotoFolder>,
+    gallery: Option<gallery::Gallery>,
+    gallery_margin: (i32, i32),
     photo_direction: i32,
     live: Option<LivePreview>,
+    live_restoring: Option<i64>,
     motion_clip: Option<motion_photo::Clip>,
     stream: Option<StreamInput>,
     history: History,
@@ -863,17 +871,12 @@ impl App {
     }
 
     fn read_media(&mut self, refresh_queue: bool) {
-        if self.photo_switch.is_some() {
+        if self.photo_switch.is_some() || self.live.is_some() {
             // Keep the outgoing photo HUD until mpv has loaded the new
-            // item. Several properties can become empty in between.
+            // still. A Live clip is never the user-facing media item.
             return;
         }
         let mut media = Media::read_metadata(&self.mpv);
-        if let Some(live) = &self.live
-            && self.active_file == Some(live.clip_id)
-        {
-            media.title.clone_from(&live.title);
-        }
         if refresh_queue {
             media.read_queue(&self.mpv);
         } else {
@@ -907,6 +910,20 @@ impl App {
             None
         };
         self.tone_renderer.update(&self.mpv, signal, self.mapping)
+    }
+
+    fn adjust_picture(&mut self, settings: picture::Settings) -> Result<(), String> {
+        if settings != self.picture {
+            if let Err(error) = settings.apply(self.picture, &self.mpv) {
+                let _ = self.picture.apply(settings, &self.mpv);
+                return Err(error);
+            }
+            self.picture = settings;
+            if let Err(error) = settings.save() {
+                self.note(format!("Couldn’t save picture settings: {error}"));
+            }
+        }
+        Ok(())
     }
 
     fn open_files(&mut self, files: impl IntoIterator<Item = String>, mode: OpenMode) {
@@ -986,6 +1003,7 @@ impl App {
     fn prepare_photos(&mut self) {
         self.motion_clip = None;
         if self.media.kind != Kind::Image {
+            self.close_gallery();
             self.photos = None;
             self.mpv.preload(Vec::new());
             return;
@@ -996,9 +1014,13 @@ impl App {
             .as_mut()
             .is_some_and(|folder| folder.select(Path::new(&self.media.path)))
         {
+            if let (Some(gallery), Some(folder)) = (&mut self.gallery, &self.photos) {
+                gallery.select(folder.index);
+            }
             self.warm_photos();
             return;
         }
+        self.close_gallery();
         self.photos = PhotoFolder::scan(&self.media.path);
         self.warm_photos();
         if let Some(folder) = &self.photos
@@ -1023,11 +1045,41 @@ impl App {
         }
     }
 
+    fn close_gallery(&mut self) {
+        if let Some(mut gallery) = self.gallery.take() {
+            gallery.draw(&self.mpv, None);
+        }
+    }
+
+    fn gallery_visible(&self) -> bool {
+        self.gallery.is_some()
+            && self.media.kind == Kind::Image
+            && self.slideshow.is_none()
+            && self.editor.is_none()
+    }
+
+    fn update_gallery_margin(&mut self, (w, h): (i32, i32), scale: f64) {
+        let margin = if h > 0 && w > 0 && self.gallery_visible() {
+            ui::gallery_margin((w, h), scale, self.gallery.as_ref().unwrap().height)
+        } else {
+            0
+        };
+        if self.gallery_margin != (margin, h) {
+            if margin != 0 || self.gallery_margin.0 != 0 {
+                let ratio = f64::from(margin) / f64::from(h.max(1));
+                let _ = self
+                    .mpv
+                    .set("video-margin-ratio-bottom", &ratio.to_string());
+            }
+            self.gallery_margin = (margin, h);
+        }
+    }
+
     fn warm_photos(&self) {
         self.mpv.preload(
             self.photos
                 .as_ref()
-                .map(|folder| folder.preload_paths(self.photo_direction))
+                .map(|folder| folder.preload_paths(self.photo_direction, self.gallery.is_some()))
                 .unwrap_or_default(),
         );
     }
@@ -1451,12 +1503,23 @@ impl App {
     fn next(&mut self, direction: i32) {
         // Use the already selected entry, even mid-load. Avoid a full
         // metadata refresh or GPU readback on the navigation hot path.
-        let current = self.photo_switch.map(|(_, index)| index).or_else(|| {
-            self.mpv
-                .get("playlist-pos")
-                .as_u64()
-                .and_then(|index| usize::try_from(index).ok())
-        });
+        let current = self
+            .photo_switch
+            .map(|(_, index)| index)
+            .or_else(|| {
+                self.live.as_ref().and_then(|live| {
+                    self.queue_snapshot
+                        .ids
+                        .iter()
+                        .position(|id| *id == live.photo_id)
+                })
+            })
+            .or_else(|| {
+                self.mpv
+                    .get("playlist-pos")
+                    .as_u64()
+                    .and_then(|index| usize::try_from(index).ok())
+            });
         if self.media.kind == Kind::Image
             && let Some(folder) = &mut self.photos
             && let Some(path) = current.and_then(|index| self.media.playlist.get(index))
@@ -1666,11 +1729,7 @@ impl App {
             self.mpv.clear_motion();
             return Err("Could not queue the Live Photo clip".into());
         };
-        self.live = Some(LivePreview {
-            photo_id,
-            clip_id,
-            title: self.media.title.clone(),
-        });
+        self.live = Some(LivePreview { photo_id, clip_id });
         let result = self.animate_photo_change(index, clip_id, Transition::Fade);
         if result.is_err() {
             self.finish_live(false);
@@ -1689,9 +1748,14 @@ impl App {
             return;
         };
         let queue = QueueSnapshot::read(&self.mpv);
-        if resume_photo && let Some(index) = queue.ids.iter().position(|id| *id == preview.photo_id)
+        if resume_photo
+            && let Some(index) = queue.ids.iter().position(|id| *id == preview.photo_id)
+            && self
+                .animate_photo_change(index, preview.photo_id, Transition::Fade)
+                .is_ok()
         {
-            let _ = self.animate_photo_change(index, preview.photo_id, Transition::Fade);
+            self.photo_switch = Some((preview.photo_id, index));
+            self.live_restoring = Some(preview.photo_id);
         }
         if let Some(index) = queue.ids.iter().position(|id| *id == preview.clip_id) {
             let _ = self.mpv.command(&["playlist-remove", &index.to_string()]);
@@ -1700,12 +1764,26 @@ impl App {
         self.queue_snapshot = QueueSnapshot::read(&self.mpv);
     }
 
+    fn restore_live_framing(&self) {
+        let _ = self.mpv.photo_zoom(self.zoom, true);
+        let _ = self.mpv.set(
+            "file-local-options/video-zoom",
+            &(f64::from(self.photo_zoom_steps) / 5.0).to_string(),
+        );
+        for (key, position) in ["video-pan-x", "video-pan-y"]
+            .into_iter()
+            .zip(self.photo_pan)
+        {
+            let _ = self
+                .mpv
+                .set(&format!("file-local-options/{key}"), &position.to_string());
+        }
+    }
+
     fn play_index(&mut self, index: usize) -> Result<(), String> {
-        let photo = self
-            .mpv
-            .get(&format!("playlist/{index}/filename"))
-            .as_str()
-            .is_some_and(|path| image_path(path));
+        let entry = self.mpv.get(&format!("playlist/{index}/filename"));
+        let path = entry.as_str();
+        let photo = path.is_some_and(image_path);
         let id = self.mpv.get(&format!("playlist/{index}/id")).as_i64();
         self.restore = None;
         self.failure = None;
@@ -1717,6 +1795,8 @@ impl App {
         if !photo {
             self.stop_slideshow();
         }
+        // Across gallery switches, only the native renderer presents the
+        // incoming photo. Read-ahead feeds it file bytes, not an OSD bitmap.
         if self.slideshow.is_some()
             && let Some((id, _)) = pending
             && self.slideshow_settings.transition != Transition::None
@@ -1781,9 +1861,13 @@ impl App {
         {
             return Err("Wait for the photo to finish loading.".into());
         }
-        self.mpv
-            .photo_snapshot()
-            .ok_or_else(|| "Couldn’t capture the photo. It may be too large.".into())
+        // Brightness and contrast are viewing settings, not photo edits.
+        let neutral = picture::Settings::default();
+        let snapshot = neutral
+            .apply(self.picture, &self.mpv)
+            .map(|()| self.mpv.photo_snapshot());
+        self.picture.apply(neutral, &self.mpv)?;
+        snapshot?.ok_or_else(|| "Couldn’t capture the photo. It may be too large.".into())
     }
 
     fn open_photo_editor(&mut self) -> Result<(), String> {
@@ -1848,7 +1932,7 @@ impl App {
         }
         let tx = self.tx.clone();
         self.video_inspection = Some(id);
-        self.note("Checking video crop headers…");
+        self.note("Checking video crop headers");
         thread::spawn(move || {
             let _ = tx.send(Input::VideoCropReady(id, video_crop::Plan::inspect(path)));
         });
@@ -1971,7 +2055,8 @@ impl App {
         }
         self.picker = true;
         let tx = self.tx.clone();
-        let media = (picker == Picker::SaveVideo).then(|| Path::new(&self.media.path));
+        let media = matches!(picker, Picker::SaveVideo | Picker::Gallery)
+            .then(|| Path::new(&self.media.path));
         let name = match picker {
             Picker::SaveVideo => self
                 .video_edit
@@ -1996,6 +2081,13 @@ impl App {
 
     fn receive(&mut self, input: Input) {
         match input {
+            Input::PhotoAppOpened(result) => {
+                self.picker = false;
+                self.hovered = Instant::now();
+                if let Err(error) = result {
+                    self.note(error);
+                }
+            }
             Input::VideoCropReady(id, result) => {
                 if self.video_inspection != Some(id) {
                     return;
@@ -2121,6 +2213,12 @@ impl App {
                     self.recent = parent.to_path_buf();
                 }
                 match picker {
+                    Picker::Gallery => {
+                        self.recent = PathBuf::from(value);
+                        if let Err(error) = launch::open_gallery(Path::new(value)) {
+                            self.note(format!("Couldn’t open the gallery: {error}"));
+                        }
+                    }
                     Picker::Files | Picker::Add => {
                         self.open_files(
                             values,
@@ -2232,6 +2330,10 @@ impl App {
                     }
                     return;
                 }
+                if self.live.is_some() && self.menu.is_none() && self.stream.is_none() {
+                    self.finish_live(true);
+                    return;
+                }
                 if self.slideshow.is_some() {
                     self.stop_slideshow();
                     return;
@@ -2293,6 +2395,54 @@ impl App {
                         .map_err(|e| format!("Couldn’t open the containing folder: {e}"))
                 })
             }
+            Action::OpenPhotoWith => {
+                let path = if self.menu == Some(Menu::Context) {
+                    self.context_gallery_photo
+                        .and_then(|index| self.gallery.as_ref()?.file(index))
+                        .map(Path::to_path_buf)
+                } else {
+                    None
+                };
+                self.menu = None;
+                let path = path.unwrap_or_else(|| PathBuf::from(&self.media.path));
+                if self.media.kind != Kind::Image || self.picker || !path.is_absolute() {
+                    return;
+                }
+                self.picker = true;
+                let tx = self.tx.clone();
+                thread::spawn(move || {
+                    let _ = tx.send(Input::PhotoAppOpened(platform::open_photo_with(&path)));
+                });
+                Ok(())
+            }
+            Action::GallerySelect(index) => {
+                if self.menu.take().is_some() {
+                    return;
+                }
+                if let Some(path) = self
+                    .gallery
+                    .as_ref()
+                    .and_then(|gallery| gallery.file(index))
+                {
+                    let path = path.to_string_lossy().into_owned();
+                    if self.live.is_none() && self.photo_switch.is_none() && self.media.path == path
+                    {
+                        return;
+                    }
+                    self.select_photo(path)
+                } else {
+                    Ok(())
+                }
+            }
+            Action::GalleryScroll(by) => {
+                if self.menu.is_none()
+                    && let Some(gallery) = &mut self.gallery
+                {
+                    gallery.scroll(by);
+                }
+                Ok(())
+            }
+            Action::GalleryResize => Ok(()),
             Action::ShowInPlaylist => {
                 self.refresh_media();
                 self.menu = Some(Menu::Playlist);
@@ -2302,12 +2452,14 @@ impl App {
                 return;
             }
             Action::OpenFiles
+            | Action::OpenGallery
             | Action::AddFiles
             | Action::OpenSubtitles
             | Action::Save
             | Action::Load => {
                 let picker = match action {
                     Action::OpenFiles => Picker::Files,
+                    Action::OpenGallery => Picker::Gallery,
                     Action::AddFiles => Picker::Add,
                     Action::OpenSubtitles => Picker::Subtitles,
                     Action::Save => Picker::Save,
@@ -2557,6 +2709,14 @@ impl App {
             Action::Subtitles(id) => self.subtitles.select(&self.mpv, id),
             Action::Speed(step) => self.step_playback_speed(step),
             Action::Delay(track, step) => self.adjust_delay(track, step),
+            Action::PictureStep(control, step) => {
+                if let Some(settings) = self.picture.step(control, step) {
+                    self.adjust_picture(settings)
+                } else {
+                    Ok(())
+                }
+            }
+            Action::ResetPicture => self.adjust_picture(picture::Settings::default()),
             Action::Quality(bitrate) => {
                 if self.quality == bitrate || !self.media.hls {
                     return;
@@ -2929,6 +3089,16 @@ impl App {
             PointerEvent::Down => {
                 self.photo_drag = None;
                 match target {
+                    Some(Action::GalleryResize) if self.menu.is_none() => {
+                        if let (Some(frame), Some(gallery), Some(point)) =
+                            (&self.frame, &mut self.gallery, mouse)
+                        {
+                            let height = ui::filmstrip_height(frame.resolution(), gallery.height);
+                            gallery.begin_resize(frame.logical_y(point), height);
+                        }
+                        self.pending_click = None;
+                        self.pressed = None;
+                    }
                     Some(action @ Action::SetVolume(_)) => {
                         self.pending_click = None;
                         self.pressed = Some(action.clone());
@@ -2963,6 +3133,14 @@ impl App {
             }
             PointerEvent::Up => {
                 self.drag_origin = None;
+                if self
+                    .gallery
+                    .as_mut()
+                    .is_some_and(gallery::Gallery::end_resize)
+                {
+                    self.pressed = None;
+                    return;
+                }
                 self.drag_photo_to(mouse);
                 if self.photo_drag.take().is_some_and(|drag| drag.moved) {
                     self.pressed = None;
@@ -2989,6 +3167,9 @@ impl App {
                 }
             }
             PointerEvent::Cancel => {
+                if let Some(gallery) = &mut self.gallery {
+                    gallery.end_resize();
+                }
                 self.pressed = None;
                 self.drag_origin = None;
                 self.photo_drag = None;
@@ -3000,6 +3181,12 @@ impl App {
         match event {
             Event::Shutdown => return false,
             Event::Start(id) => {
+                if self.live.as_ref().is_some_and(|live| live.clip_id == id) {
+                    self.active_file = Some(id);
+                    self.photo_drag = None;
+                    self.pending_click = None;
+                    return true;
+                }
                 self.video_inspection = None;
                 if self.editor.is_some() {
                     self.close_editor(false);
@@ -3045,8 +3232,11 @@ impl App {
                     self.menu = None;
                 }
                 self.photo_drag = None;
-                self.photo_pan = [0.0; 2];
-                self.photo_zoom_steps = 0;
+                if self.live_restoring != Some(id) {
+                    self.live_restoring = None;
+                    self.photo_pan = [0.0; 2];
+                    self.photo_zoom_steps = 0;
+                }
                 if self
                     .photo_transition
                     .as_ref()
@@ -3064,11 +3254,26 @@ impl App {
                 self.hovered = Instant::now();
             }
             Event::Loaded => {
+                if self
+                    .live
+                    .as_ref()
+                    .is_some_and(|live| Some(live.clip_id) == self.active_file)
+                {
+                    self.restore_live_framing();
+                    return true;
+                }
                 if let Some((target, _)) = self.photo_switch {
                     if self.active_file != Some(target) {
                         return true;
                     }
                     self.photo_switch = None;
+                }
+                if self
+                    .live_restoring
+                    .take()
+                    .is_some_and(|id| self.active_file == Some(id))
+                {
+                    self.restore_live_framing();
                 }
                 self.pending_click = None;
                 self.tone_ready = true;
@@ -3183,6 +3388,9 @@ impl App {
                 self.save_history(sample);
             }
             Event::End { id, eof, error } => {
+                if let Some(gallery) = &mut self.gallery {
+                    gallery.start_rendering();
+                }
                 if self
                     .opening
                     .as_ref()
@@ -3255,6 +3463,9 @@ impl App {
                 // the next frame is enough if playback actually went idle.
             }
             Event::FrameReady => {
+                if let Some(gallery) = &mut self.gallery {
+                    gallery.start_rendering();
+                }
                 if self
                     .opening
                     .as_ref()
@@ -3298,6 +3509,24 @@ impl App {
                         return true;
                     }
                     "enter" | "space" if self.activate_focus() => return true,
+                    "wheel-up" | "wheel-down" | "wheel-left" | "wheel-right"
+                        if self.menu.is_none()
+                            && self.stream.is_none()
+                            && mouse_position(&self.mpv).is_some_and(|p| {
+                                self.frame
+                                    .as_ref()
+                                    .is_some_and(|frame| frame.is_over_gallery(p))
+                            }) =>
+                    {
+                        self.action(Action::GalleryScroll(
+                            if matches!(name.as_str(), "wheel-up" | "wheel-left") {
+                                -1
+                            } else {
+                                1
+                            },
+                        ));
+                        return true;
+                    }
                     "wheel-up" | "wheel-down"
                         if self.wheel_photo(if name == "wheel-up" { 1 } else { -1 }) =>
                     {
@@ -3314,6 +3543,11 @@ impl App {
                         if let Some(point) = mouse_position(&self.mpv) {
                             self.hovered = Instant::now();
                             self.context_anchor = Some(point);
+                            self.context_gallery_photo =
+                                self.frame.as_ref().and_then(|frame| match frame.at(point) {
+                                    Action::GallerySelect(index) => Some(index),
+                                    _ => None,
+                                });
                             self.menu = Some(Menu::Context);
                             self.scroll = 0;
                         }
@@ -3489,6 +3723,12 @@ impl App {
             let resize = timing.dimensions != self.timing.dimensions;
             let backing_scale = timing.backing_scale;
             let rescale = backing_scale != self.timing.backing_scale;
+            if let (Some(gallery), Some(frame), Some(point)) =
+                (&mut self.gallery, &self.frame, timing.mouse)
+            {
+                gallery.resize_to(frame.logical_y(point));
+            }
+            self.update_gallery_margin((w, h), backing_scale);
             if let Some(editor) = &mut self.editor {
                 if resize || rescale {
                     editor.finish_drag();
@@ -3627,6 +3867,8 @@ impl App {
                     .as_ref()
                     .filter(|_| self.media.kind == Kind::Image)
                     .map(|folder| (folder.index, folder.files().len())),
+                gallery: (self.gallery_visible() && self.stream.is_none())
+                    .then(|| self.gallery.as_ref().unwrap().view()),
                 live_available: self.media.kind == Kind::Image
                     && self.photo_switch.is_none()
                     && (self.embedded_motion().is_some()
@@ -3701,12 +3943,14 @@ impl App {
                 buffered: self.timing.buffered,
                 menu: self.menu,
                 context_anchor: self.context_anchor,
+                context_gallery_photo: self.context_gallery_photo,
                 scroll: self.scroll,
                 hdr: self.hdr,
                 mapping: self.mapping,
                 devices: &self.devices.decoders,
                 decoder: self.decoder,
                 render_mode: self.render_mode,
+                picture: self.picture,
                 fast_render: self.fast_render,
                 speed: if self.timing.reverse {
                     -self.timing.speed
@@ -3731,6 +3975,9 @@ impl App {
             }
             self.draw_pan_cursor(&mut frame);
             logo.show(&self.mpv, frame.logo_bounds());
+            if let Some(gallery) = &mut self.gallery {
+                gallery.draw(&self.mpv, frame.gallery_strip.as_ref());
+            }
             if let Some(end) = self.focus_after_scroll.take() {
                 let targets = frame.focus_targets(false);
                 self.focus = if end { targets.last() } else { targets.first() }.cloned();
@@ -3859,8 +4106,15 @@ fn entry(
         println!("Coffee {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    let gallery_folder = if first.as_deref().is_some_and(|x| x == "--gallery") {
+        let folder = arguments.next().ok_or("Provide a folder for --gallery")?;
+        Some(PhotoFolder::open_directory(Path::new(&folder))?)
+    } else {
+        None
+    };
     let (mode, first) = match first.as_deref().and_then(|arg| arg.to_str()) {
         Some("--add-to-queue") => (OpenMode::Add, None),
+        Some("--gallery") => (OpenMode::Play, None),
         Some("--replace-queue") => (
             OpenMode::Replace(
                 arguments
@@ -3883,7 +4137,10 @@ fn entry(
             .chain(platform_files),
         mode,
     );
-    let photo = (request.files.is_empty() && !photos.is_empty()).then(|| photos.remove(0));
+    let photo = gallery_folder
+        .as_ref()
+        .map(|folder| folder.files()[0].to_string_lossy().into_owned())
+        .or_else(|| (request.files.is_empty() && !photos.is_empty()).then(|| photos.remove(0)));
     // Let the disk start reading while the graphics backend initializes.
     // Don't wait for this read: mpv can still open the original normally.
     let photo_cache = photo.as_deref().and_then(preload::Cache::for_startup);
@@ -3951,6 +4208,8 @@ fn entry(
         .unwrap_or_else(env::temp_dir);
     let next_update_check =
         (playback.is_some() && env::var_os("COFFEE_NO_UPDATE_CHECK").is_none()).then(Instant::now);
+    let picture = picture::Settings::load();
+    picture.apply(picture::Settings::default(), &mpv)?;
     let mut app = App {
         mpv,
         playback,
@@ -3961,6 +4220,7 @@ fn entry(
         frame: None,
         menu: None,
         context_anchor: None,
+        context_gallery_photo: None,
         scroll: 0,
         hdr: Hdr::Auto,
         mapping: tone_mapping::Controls::default(),
@@ -3969,6 +4229,7 @@ fn entry(
         devices,
         decoder,
         render_mode: RenderMode::Auto,
+        picture,
         fast_render: false,
         quality: "max",
         toast: (String::new(), Instant::now()),
@@ -4010,9 +4271,12 @@ fn entry(
         slideshow: None,
         slideshow_settings: slideshow::Settings::load(),
         slideshow_music: None,
-        photos: None,
+        photos: gallery_folder,
+        gallery: None,
+        gallery_margin: (0, 0),
         photo_direction: 1,
         live: None,
+        live_restoring: None,
         motion_clip: None,
         stream: None,
         history,
@@ -4035,6 +4299,11 @@ fn entry(
     };
     if let Some(photo) = photo {
         app.mpv.command(&["loadfile", &photo, "replace"])?;
+        if let Some(folder) = &app.photos {
+            app.mpv
+                .append_files(folder.files().iter().skip(1).map(PathBuf::as_path))?;
+            app.gallery = Some(gallery::Gallery::new(folder.files()));
+        }
         app.queue_snapshot = QueueSnapshot::read(&app.mpv);
     } else {
         app.queue_playback(request)?;

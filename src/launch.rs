@@ -73,6 +73,10 @@ pub fn open_photo(path: &str) -> io::Result<()> {
     spawn(coffee()?.arg(path))
 }
 
+pub fn open_gallery(path: &Path) -> io::Result<()> {
+    spawn(coffee()?.arg("--gallery").arg(path))
+}
+
 fn coffee() -> io::Result<Command> {
     #[allow(unused_mut)]
     let mut command = Command::new(env::current_exe()?);

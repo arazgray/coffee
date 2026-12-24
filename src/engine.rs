@@ -290,6 +290,7 @@ pub struct Engine {
     cache: Option<crate::preload::Cache>,
     stream_slot: Box<crate::preload::StreamSlot>,
     photo_zoom: Cell<crate::state::PhotoZoom>,
+    preview_raw: bool,
     hud_properties: RefCell<[Option<Value>; HUD_PROPERTIES.len()]>,
 }
 
@@ -317,6 +318,7 @@ enum Output {
     Window,
     Test,
     Soundtrack,
+    Gallery,
 }
 
 pub struct Snapshot {
@@ -413,6 +415,10 @@ impl Engine {
         Ok(mpv)
     }
 
+    pub fn gallery_decoder() -> Result<Self, String> {
+        Self::create_with_output(None, Output::Gallery, None, "no", None)
+    }
+
     fn create_with_output(
         input_conf: Option<&Path>,
         output: Output,
@@ -434,10 +440,11 @@ impl Engine {
             raw_mode: Cell::new(None),
             midi: RefCell::new(None),
             cancelled_source: Cell::new(false),
-            cache: (!matches!(output, Output::Soundtrack))
+            cache: (!matches!(output, Output::Soundtrack | Output::Gallery))
                 .then(|| cache.unwrap_or_else(crate::preload::Cache::new)),
             stream_slot: Box::default(),
             photo_zoom: Cell::default(),
+            preview_raw: matches!(output, Output::Gallery),
             hud_properties: RefCell::new(Default::default()),
         };
         let options = [
@@ -475,9 +482,26 @@ impl Engine {
         for (key, value) in options {
             mpv.option(key, value)?;
         }
-        if matches!(output, Output::Test) {
+        if matches!(output, Output::Test | Output::Gallery) {
             for (key, value) in [("vo", "null"), ("ao", "null"), ("pause", "yes")] {
                 mpv.option(key, value)?;
+            }
+            if matches!(output, Output::Gallery) {
+                for (key, value) in [
+                    ("terminal", "no"),
+                    ("aid", "no"),
+                    ("sid", "no"),
+                    ("audio-file-auto", "no"),
+                    ("sub-auto", "no"),
+                    ("vd-lavc-threads", "1"),
+                    ("cache", "no"),
+                    (
+                        "vf",
+                        "lavfi=[scale=w='min(iw,320)':h='min(ih,240)':force_original_aspect_ratio=decrease:flags=area]",
+                    ),
+                ] {
+                    mpv.option(key, value)?;
+                }
             }
         } else if matches!(output, Output::Soundtrack) {
             for (key, value) in [
@@ -711,6 +735,10 @@ impl Engine {
         // Unscaled, opaque RGBA for the editor. This applies the displayed
         // orientation but excludes pan, zoom, letterboxing and controls.
         self.capture(&PHOTO_SNAPSHOT_ARGS, MAX_PHOTO_PIXELS as usize)
+    }
+
+    pub fn gallery_thumbnail(&self) -> Option<Snapshot> {
+        self.capture(&PHOTO_SNAPSHOT_ARGS, 320 * 240)
     }
 
     fn capture(&self, args: &[*const c_char; 4], max_pixels: usize) -> Option<Snapshot> {
@@ -1062,7 +1090,7 @@ impl Engine {
         }
         let raw = crate::raw_source::local(path);
         if raw || crate::extended_photo::local(path) {
-            return match crate::image_source::Job::start(path.to_owned(), raw) {
+            return match crate::image_source::Job::start(path.to_owned(), raw, self.preview_raw) {
                 Ok(job) => {
                     self.photo_decode.replace(Some((hook, raw, job)));
                     true

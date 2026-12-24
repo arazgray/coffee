@@ -50,6 +50,7 @@ fn picker_filter(picker: crate::Picker) -> (&'static str, Vec<&'static str>) {
     use crate::Picker::*;
     match picker {
         Files | Add | Locate => ("Media files", media_extensions().collect()),
+        Gallery => ("Folders", Vec::new()),
         SlideshowMusic => ("Audio files", AUDIO_EXTENSIONS.split_whitespace().collect()),
         Subtitles => (
             "Subtitle files",
@@ -96,14 +97,19 @@ pub fn pick(
     use crate::Picker::*;
     let (label, extensions) = picker_filter(picker);
     let base = rfd::FileDialog::new()
-        .set_title(if picker == Locate {
-            "Locate media · Coffee"
-        } else {
-            "Coffee"
+        .set_title(match picker {
+            Locate => "Locate media · Coffee",
+            Gallery => "Open Folder as Gallery · Coffee",
+            _ => "Coffee",
         })
-        .set_directory(recent)
-        .add_filter(label, &extensions);
+        .set_directory(recent);
+    let base = if extensions.is_empty() {
+        base
+    } else {
+        base.add_filter(label, &extensions)
+    };
     let paths = match picker {
+        Gallery => base.pick_folder().map(|path| vec![path]),
         Files | Add => base.add_filter("All files", &["*"]).pick_files(),
         Save | SaveVideo => {
             let (title, filename, _) = save_picker(picker, name).unwrap();
@@ -179,6 +185,14 @@ fn portal_pick(
                 .send()
                 .await?
                 .response()
+        } else if picker == Gallery {
+            OpenFileRequest::default()
+                .title("Open Folder as Gallery · Coffee")
+                .directory(true)
+                .current_folder::<&std::path::Path>(recent)?
+                .send()
+                .await?
+                .response()
         } else {
             OpenFileRequest::default()
                 .title(if picker == Locate {
@@ -230,7 +244,15 @@ fn kdialog_pick(
     if multi {
         dialog.args(["--multiple", "--separate-output"]);
     }
-    if let Some((title, filename, filter)) = save_picker(picker, name) {
+    if picker == Gallery {
+        dialog
+            .args([
+                "--title",
+                "Open Folder as Gallery · Coffee",
+                "--getexistingdirectory",
+            ])
+            .arg(recent);
+    } else if let Some((title, filename, filter)) = save_picker(picker, name) {
         dialog
             .args(["--title", title])
             .arg("--getsavefilename")
@@ -257,6 +279,108 @@ fn kdialog_pick(
         }
         Some(1) => Ok(Vec::new()),
         _ => Err("KDialog could not open the file chooser.".into()),
+    }
+}
+
+pub fn open_photo_with(path: &std::path::Path) -> Result<(), String> {
+    if !path.is_absolute() || !path.is_file() {
+        return Err("Open With needs a local photo file.".into());
+    }
+    choose_photo_app(path)
+}
+
+#[cfg(target_os = "linux")]
+fn choose_photo_app(path: &std::path::Path) -> Result<(), String> {
+    use ashpd::{
+        Error,
+        desktop::{ResponseError, open_uri::OpenFileRequest},
+    };
+    use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
+
+    let open = |write| {
+        OpenOptions::new()
+            .read(true)
+            .write(write)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+    };
+    let (file, writeable) = open(true)
+        .map(|file| (file, true))
+        .or_else(|_| open(false).map(|file| (file, false)))
+        .map_err(|error| format!("Couldn’t open the photo: {error}"))?;
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err("Open With needs a regular file.".into());
+    }
+    let chooser = pollster::block_on(async {
+        OpenFileRequest::default()
+            .ask(true)
+            .writeable(writeable)
+            .send_file(&file)
+            .await?
+            .response()
+    });
+    match chooser {
+        Ok(()) | Err(Error::Response(ResponseError::Cancelled)) => Ok(()),
+        Err(error) => Err(format!("Couldn’t open the system app chooser: {error}")),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn choose_photo_app(path: &std::path::Path) -> Result<(), String> {
+    let Some(app) = rfd::FileDialog::new()
+        .set_title("Choose an app to open this photo")
+        .set_directory("/Applications")
+        .add_filter("Applications", &["app"])
+        .pick_file()
+    else {
+        return Ok(());
+    };
+    let status = Command::new("/usr/bin/open")
+        .arg("-a")
+        .arg(app)
+        .arg(path)
+        .status()
+        .map_err(|error| format!("Couldn’t open the photo: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("The selected app couldn’t open the photo.".into())
+    }
+}
+
+#[cfg(windows)]
+fn choose_photo_app(path: &std::path::Path) -> Result<(), String> {
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt, ptr};
+
+    #[repr(C)]
+    struct OpenAsInfo {
+        file: *const u16,
+        class: *const u16,
+        flags: u32,
+    }
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHOpenWithDialog(parent: *mut c_void, info: *const OpenAsInfo) -> i32;
+    }
+    let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    // OAIF_EXEC opens the file without asking to change its default app.
+    let result = unsafe {
+        SHOpenWithDialog(
+            ptr::null_mut(),
+            &OpenAsInfo {
+                file: name.as_ptr(),
+                class: ptr::null(),
+                flags: 0x4,
+            },
+        )
+    };
+    if result >= 0 || matches!(result as u32, 0x800704c7 | 0x80004004) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Couldn’t open the system app chooser (0x{:08x}).",
+            result as u32
+        ))
     }
 }
 

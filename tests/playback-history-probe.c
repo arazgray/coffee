@@ -1,16 +1,21 @@
 /* Linux test probe: keep real libmpv rendering, expose test IPC and HUD text. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 extern int mpv_set_option_string(void *, const char *, const char *);
+extern char *mpv_get_property_string(void *, const char *);
+extern void mpv_free(void *);
 
 int mpv_initialize(void *ctx) {
+    static atomic_int player_count;
     int (*initialize)(void *) = dlsym(RTLD_NEXT, "mpv_initialize");
     mpv_set_option_string(ctx, "gpu-sw", "yes");
-    mpv_set_option_string(ctx, "input-ipc-server", getenv("COFFEE_TEST_IPC"));
+    if (atomic_fetch_add(&player_count, 1) == 0)
+        mpv_set_option_string(ctx, "input-ipc-server", getenv("COFFEE_TEST_IPC"));
     mpv_set_option_string(ctx, "ao", "null");
     return initialize(ctx);
 }
@@ -67,6 +72,42 @@ int mpv_command(void *ctx, const char **args) {
                 fputs("done\n", out);
                 fclose(out);
             }
+        }
+    }
+    const char *gallery = getenv("COFFEE_TEST_GALLERY");
+    if (result >= 0 && gallery && !strcmp(args[0], "set") &&
+        !strcmp(args[1], "stream-open-filename") &&
+        !strncmp(args[2], "coffee-ram://", strlen("coffee-ram://"))) {
+        char *path = mpv_get_property_string(ctx, "path");
+        FILE *out = fopen(gallery, "a");
+        if (out) {
+            if (path)
+                fprintf(out, "cached %s\n", path);
+            fclose(out);
+        }
+        if (path)
+            mpv_free(path);
+    }
+    if (result >= 0 && gallery && args[1] &&
+        (!strcmp(args[1], "6") || !strcmp(args[1], "7") || !strcmp(args[1], "8"))) {
+        FILE *out = fopen(gallery, "a");
+        if (out) {
+            if (!strcmp(args[0], "overlay-add") && args[4][0] == '&') {
+                const unsigned char *pixels = (void *)strtoull(args[4] + 1, NULL, 10);
+                size_t w = strtoul(args[7], NULL, 10), h = strtoul(args[8], NULL, 10);
+                size_t stride = strtoul(args[9], NULL, 10), painted = 0;
+                if (!strcmp(args[1], "6")) {
+                    for (size_t y = 0; y < h; ++y)
+                        for (size_t x = 0; x < w; ++x)
+                            painted += pixels[y * stride + x * 4 + 3] != 0;
+                    fprintf(out, "%s add %zu\n", args[1], painted);
+                } else {
+                    fprintf(out, "%s add\n", args[1]);
+                }
+            } else if (!strcmp(args[0], "overlay-remove")) {
+                fprintf(out, "%s remove\n", args[1]);
+            }
+            fclose(out);
         }
     }
     return result;
