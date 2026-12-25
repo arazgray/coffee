@@ -22,15 +22,15 @@
 
 ## Download
 
-**Coffee 1.23** · [Latest release](https://github.com/arazgray/coffee/releases/latest) · [SHA-256 checksums](https://github.com/arazgray/coffee/releases/download/v1.23/SHA256SUMS.txt)
+**Coffee 1.24** · [Latest release](https://github.com/arazgray/coffee/releases/latest) · [SHA-256 checksums](https://github.com/arazgray/coffee/releases/download/v1.24/SHA256SUMS.txt)
 
 | OS | Architecture |
 | --- | --- |
-| Linux — Ubuntu, Kubuntu, Debian (`.deb`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.23/coffee-1.23.0-amd64.deb) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.23/coffee-1.23.0-arm64.deb) |
-| Linux — Fedora (`.rpm`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.23/coffee-media-player-1.23.0-1.x86_64.rpm) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.23/coffee-media-player-1.23.0-1.aarch64.rpm) |
-| Linux — Arch and other distributions (`.tar.gz`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.23/coffee-1.23.0-linux-x86_64.tar.gz) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.23/coffee-1.23.0-linux-aarch64.tar.gz) |
-| macOS (`.zip`) | [Apple Silicon (ARM64)](https://github.com/arazgray/coffee/releases/download/v1.23/coffee-1.23.0-macos-arm64.zip) · [Intel (x86-64)](https://github.com/arazgray/coffee/releases/download/v1.23/coffee-1.23.0-macos-x86_64.zip) |
-| Windows x64 | [Setup (.exe)](https://github.com/arazgray/coffee/releases/download/v1.23/coffee-1.23.0-windows-x86_64-setup.exe) · [Portable (.zip)](https://github.com/arazgray/coffee/releases/download/v1.23/coffee-1.23.0-windows-x86_64.zip) · [Runtime sources](https://github.com/arazgray/coffee/releases/download/v1.23/coffee-1.23.0-windows-x86_64-runtime-sources.zip) |
+| Linux — Ubuntu, Kubuntu, Debian (`.deb`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.24/coffee-1.24.0-amd64.deb) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.24/coffee-1.24.0-arm64.deb) |
+| Linux — Fedora (`.rpm`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.24/coffee-media-player-1.24.0-1.x86_64.rpm) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.24/coffee-media-player-1.24.0-1.aarch64.rpm) |
+| Linux — Arch and other distributions (`.tar.gz`) | [x86-64](https://github.com/arazgray/coffee/releases/download/v1.24/coffee-1.24.0-linux-x86_64.tar.gz) · [ARM64](https://github.com/arazgray/coffee/releases/download/v1.24/coffee-1.24.0-linux-aarch64.tar.gz) |
+| macOS (`.zip`) | [Apple Silicon (ARM64)](https://github.com/arazgray/coffee/releases/download/v1.24/coffee-1.24.0-macos-arm64.zip) · [Intel (x86-64)](https://github.com/arazgray/coffee/releases/download/v1.24/coffee-1.24.0-macos-x86_64.zip) |
+| Windows x64 | [Setup (.exe)](https://github.com/arazgray/coffee/releases/download/v1.24/coffee-1.24.0-windows-x86_64-setup.exe) · [Portable (.zip)](https://github.com/arazgray/coffee/releases/download/v1.24/coffee-1.24.0-windows-x86_64.zip) · [Runtime sources](https://github.com/arazgray/coffee/releases/download/v1.24/coffee-1.24.0-windows-x86_64-runtime-sources.zip) |
 
 ## Install
 
@@ -74,7 +74,7 @@ Linux `.deb` and `.rpm` installs use the system package manager and may ask for 
 - Right-click a local **H.264 or H.265 video** in **MP4, MOV, or MKV**, choose **Crop Video**, and adjust the box on the paused frame. **Save crop** writes a new file in the original container. Coffee changes the crop headers and copies the encoded video and other tracks without re-encoding. The box snaps to the codec’s pixel grid. The hidden edges are still encoded in the file, so this cannot redact video. Coffee requires a single video track, square pixels, and FFmpeg with `ffprobe`; it refuses files it can’t crop this way.
 - **Open Streams** accepts HTTP(S), HLS, DASH, RTSP and RTSPS feeds, and raw RTP or UDP. Paste with **Ctrl+V** (or **Command+V** where supported), or click a URL under **Recently streamed**, then choose **Open stream**. Changing the HLS bitrate cap reloads the stream and returns to the same position for seekable on-demand playback.
 - The **Subtitles** panel has an **LTR | RTL** switch for text captions. Select the active direction again to return to the track’s default rendering. Forced direction uses plain text with the same subtitle font, size, and outline; it does not alter image-based subtitles. Use **Font** to search installed system fonts and choose one for text subtitles, or select **System default** to reset. Coffee remembers your choice. The **Encoding** dropdown can reload an external text track with UTF-8, Windows-1256 (Arabic), or another common encoding. Subtitles move above the playback bar when it appears.
-- **Playlist → Load** imports `.m3u`, `.m3u8`, `.xspf`, and `.pls`, plus native `.coffee.json` and older `.kahve.json` playlists. Relative paths resolve against the playlist's location. Playlists refer to paths and URLs; they don't copy media.
+- **Playlist → Load** imports `.m3u`, `.m3u8`, `.xspf`, `.pls`, `.asx`, `.wpl`, `.smil`, Winamp `.b4s`, QuickTime `.qtl`, and iTunes Music Library XML, plus native `.coffee.json` and older `.kahve.json` playlists. iTunes imports the library's track locations, not its named playlists. Relative paths resolve against the playlist's location. Playlists refer to paths and URLs; they don't copy media.
 - Double-click a photo or video to toggle fullscreen. Double-click open space on either control bar to maximize or restore. Right-click for playback actions and the current item's containing folder or playlist entry.
 - The player and stream dialog are always dark. On KDE Plasma 6, Coffee adds a dark window-frame rule scoped to `coffee`. Other Linux compositors may control their own decorations. Coffee requests a dark frame on Windows and macOS.
 
@@ -148,10 +148,23 @@ Local JPEG XL doesn’t require FFmpeg’s optional decoder. The built-in JPEG X
 | Windows Media Audio | `.wma`, `.asf` |
 | Dolby Digital / Digital Plus, DTS, and AMR | `.ac3`, `.eac3`, `.dts`, `.amr` |
 | Matroska Audio | `.mka` |
-| Standard MIDI (formats 0 and 1), including RIFF MIDI | `.mid`, `.midi`, `.rmi` |
+| Standard MIDI (formats 0 and 1), RIFF MIDI, Doom DMX MUS | `.mid`, `.midi`, `.rmi`, `.mus` |
+| Commodore 64 PSID and RSID (requires `sidplayfp`) | `.sid` |
 | Other formats exposed by the runtime | Wave64 `.w64`, BWF `.bwf`, VOC `.voc`, Shorten `.shn`, WebM audio `.weba`, TrueHD `.thd`, and more |
 
 Coffee renders local MIDI files using a built-in, synthesized General MIDI sound bank. Set `COFFEE_SOUNDFONT` to an `.sf2` file to use different instruments. MIDI uses the regular queue and seek controls; rendering is limited to 30 minutes per file. The built-in bank uses original waveforms generated by `tools/make-midi-soundfont.py`.
+
+For SID, install `sidplayfp` separately and make it available on `PATH`, or set `COFFEE_SIDPLAYFP` to its executable. Coffee renders the default subtune to a seekable audio file. The default render is two minutes; `COFFEE_SID_SECONDS` accepts 1–600 seconds. Some RSID tunes also need system ROMs configured in the emulator.
+
+### Captions, discs, and network inputs
+
+- **Subtitles → Add a Subtitle File** accepts TTML/DFXP, binary EBU STL, and USF sidecars. Coffee preserves cue times and text, not author styling or positioning. Existing text-based Spruce STL files still use libmpv. For local Ogg Kate text captions, including tracks embedded in Ogg video, install libkate’s `katedec` separately. Coffee does not convert Kate graphics.
+- ARIB captions require a libmpv runtime whose FFmpeg includes an ARIB caption decoder. Profile A text was verified with `libaribb24`; a stock runtime without that decoder can recognize the track but cannot render it. SCTE-27 is not supported.
+- **Open → Open a Disc** uses the default drive. For an unencrypted disc folder or image, use **Open a Stream**, for example `dvd://menu/home/me/DVD.iso` or `bd://menu/home/me/Bluray`. Menus require libmpv 0.42 or newer built with disc navigation. Use the arrow keys and Enter in a disc menu, **Shift+D** to open it, or **Shift+B** for a Blu-ray popup. BD-J menus also require Java and the libbluray BD-J component.
+- Audio CDs use the installed libmpv CDDA backend. Video CD and SVCD playback needs GNU VCDImager’s `vcdxrip`. For a BIN image, enter `vcd://1/home/me/disc.bin`; change `1` to play a different video sequence. Coffee extracts one sequence before playback and does not emulate Video CD menus.
+- **Open a Stream** also accepts FTP, MMS (`mmsh://` or `mmst://` when the transport is known), SMB, NFS, and SFTP file addresses where supported. On Linux, Coffee can use the separately installed `libsmbclient.so.0` for guest SMB2/3 and `libnfs.so.14` for NFS. Windows can open ordinary SMB URLs via the system share client. SFTP host verification currently uses Linux `libssh.so.4`, a trusted `known_hosts` entry, and key-based authentication. Passwords in these URLs are not accepted.
+- **Open → Browse Network Media** discovers UPnP/DLNA MediaServers on the local IPv4 network. Browse their folders and play HTTP(S) media served by the discovered device. Coffee does not act as a DLNA renderer for casting from other devices.
+- Capture and tuner availability depends on libmpv/FFmpeg, OS permissions, and hardware. Examples: `av://v4l2:/dev/video0` or `av://alsa:default` on Linux, `av://avfoundation:0:none` on macOS, `av://dshow:video=Camera Name` on Windows. On Linux, `dvb://Channel Name` uses libmpv’s DVB tuner. Set `COFFEE_DVB_CHANNELS` to your channel list.
 
 Many of the same audio codecs also play as tracks inside video containers, including AAC, AC-3, E-AC-3, DTS, TrueHD, FLAC, Opus, Vorbis, and PCM. Audio passthrough and multi-channel output depend on the audio hardware and system configuration.
 

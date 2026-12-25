@@ -2,7 +2,7 @@
 use rustysynth::{MidiFile, MidiFileSequencer, SoundFont, Synthesizer, SynthesizerSettings};
 use std::{
     env,
-    io::{BufWriter, Write},
+    io::{BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -33,8 +33,25 @@ pub fn local_path(input: &str) -> Option<&Path> {
             ["mid", "midi", "rmi"]
                 .iter()
                 .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+                || (ext.eq_ignore_ascii_case("mus") && is_dmx_mus(path))
         })
         .then_some(path)
+}
+
+fn is_dmx_mus(path: &Path) -> bool {
+    let mut open = std::fs::File::options();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(libc::O_NONBLOCK);
+    }
+    open.open(path).is_ok_and(|mut file| {
+        let mut magic = [0; 4];
+        file.metadata().is_ok_and(|meta| meta.is_file())
+            && file.read_exact(&mut magic).is_ok()
+            && &magic == b"MUS\x1a"
+    })
 }
 
 pub struct Job {
@@ -45,21 +62,37 @@ pub struct Job {
 impl Job {
     pub fn start(path: PathBuf) -> Result<Self, String> {
         let is_tracker = path.to_str().and_then(crate::tracker::local_path).is_some();
-        let format = if is_tracker { "tracker" } else { "MIDI" };
+        let is_sid = path.to_str().and_then(crate::sid::local_path).is_some();
+        let format = if is_tracker {
+            "tracker"
+        } else if is_sid {
+            "SID"
+        } else {
+            "MIDI"
+        };
+        Self::spawn(format, move |token| {
+            if is_tracker {
+                crate::tracker::render_file(&path, token)
+            } else if is_sid {
+                crate::sid::render(&path, token)
+            } else {
+                render_file(&path, token)
+            }
+        })
+    }
+
+    pub fn spawn(
+        format: &'static str,
+        worker: impl FnOnce(&AtomicBool) -> Rendered + Send + std::panic::UnwindSafe + 'static,
+    ) -> Result<Self, String> {
         let cancel = Arc::new(AtomicBool::new(false));
         let token = Arc::clone(&cancel);
         let (send, result) = mpsc::sync_channel(1);
         thread::Builder::new()
-            .name("coffee-audio-render".into())
+            .name("coffee-prepare-source".into())
             .spawn(move || {
-                let result = std::panic::catch_unwind(|| {
-                    if is_tracker {
-                        crate::tracker::render_file(&path, &token)
-                    } else {
-                        render_file(&path, &token)
-                    }
-                })
-                .unwrap_or_else(|_| Err(format!("Couldn’t render this {format} file.")));
+                let result = std::panic::catch_unwind(move || worker(&token))
+                    .unwrap_or_else(|_| Err(format!("Couldn’t render this {format} file.")));
                 let _ = send.send(result);
             })
             .map_err(|error| format!("Couldn’t start {format} playback: {error}"))?;
@@ -71,7 +104,7 @@ impl Job {
             Ok(result) => Some(result),
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => {
-                Some(Err("Audio rendering ended unexpectedly.".into()))
+                Some(Err("Media preparation ended unexpectedly.".into()))
             }
         }
     }
@@ -119,11 +152,133 @@ fn render_file(path: &Path, cancel: &AtomicBool) -> Rendered {
 }
 
 fn parse(bytes: &[u8], cancel: &AtomicBool) -> Result<Arc<MidiFile>, String> {
-    let bytes = midi_payload(bytes)?;
+    let converted;
+    let bytes = if bytes.starts_with(b"MUS\x1a") {
+        converted = mus_midi(bytes, cancel).ok_or("Invalid or truncated DMX MUS score.")?;
+        &converted
+    } else {
+        midi_payload(bytes)?
+    };
     validate(bytes, cancel)?;
     MidiFile::new(&mut &bytes[..])
         .map(Arc::new)
         .map_err(|error| format!("Invalid Standard MIDI file: {error}"))
+}
+
+fn mus_midi(bytes: &[u8], cancel: &AtomicBool) -> Option<Vec<u8>> {
+    const CONTROLS: [u8; 15] = [0, 0, 1, 7, 10, 11, 91, 93, 64, 67, 120, 123, 126, 127, 121];
+    let field = |offset: usize| {
+        Some(usize::from(u16::from_le_bytes(
+            bytes.get(offset..offset + 2)?.try_into().ok()?,
+        )))
+    };
+    let size = field(4)?;
+    let start = field(6)?;
+    let channels = field(8)?;
+    if channels > 15 || start < 16 + field(12)? * 2 {
+        return None;
+    }
+    let mut score = bytes.get(start..start + size)?;
+    // Standard MIDI's initial tempo is 120 bpm. 70 pulses per beat at
+    // that tempo reproduce the DMX clock of 140 ticks per second.
+    let mut midi = b"MThd\0\0\0\x06\0\0\0\x01\0\x46MTrk\0\0\0\0".to_vec();
+    let mut volumes = [64; 16];
+    let mut delay = 0u32;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let event = byte(&mut score)?;
+        let channel = event & 15;
+        let index = usize::from(channel);
+        let channel = match channel {
+            15 => 9,
+            9..=14 => channel + 1,
+            _ => channel,
+        };
+        let mut message = [0; 3];
+        let len = match (event >> 4) & 7 {
+            0 => {
+                message = [0x80 | channel, byte(&mut score)? & 127, 0];
+                3
+            }
+            1 => {
+                let note = byte(&mut score)?;
+                if note & 128 != 0 {
+                    volumes[index] = byte(&mut score)?.min(127);
+                }
+                message = [0x90 | channel, note & 127, volumes[index]];
+                3
+            }
+            2 => {
+                let pitch = byte(&mut score)?;
+                message = [0xe0 | channel, (pitch & 1) << 6, pitch >> 1];
+                3
+            }
+            3 => {
+                let controller = usize::from(byte(&mut score)?);
+                if !(10..=14).contains(&controller) {
+                    return None;
+                }
+                let value = if controller == 12 {
+                    channels as u8 + 1
+                } else {
+                    0
+                };
+                message = [0xb0 | channel, CONTROLS[controller], value];
+                3
+            }
+            4 => {
+                let controller = usize::from(byte(&mut score)?);
+                let value = byte(&mut score)?.min(127);
+                match controller {
+                    0 => {
+                        message = [0xc0 | channel, value, 0];
+                        2
+                    }
+                    1..=9 => {
+                        message = [0xb0 | channel, CONTROLS[controller], value];
+                        3
+                    }
+                    _ => return None,
+                }
+            }
+            5 => 0,
+            6 => {
+                write_delta(&mut midi, delay)?;
+                midi.extend([0xff, 0x2f, 0]);
+                let track_len = (midi.len() - 22) as u32;
+                midi[18..22].copy_from_slice(&track_len.to_be_bytes());
+                return Some(midi);
+            }
+            _ => return None,
+        };
+        if len != 0 {
+            write_delta(&mut midi, delay)?;
+            midi.extend(&message[..len]);
+            delay = 0;
+        }
+        if event & 128 != 0 {
+            delay = delay.checked_add(variable(&mut score)?)?;
+        }
+    }
+}
+
+fn write_delta(out: &mut Vec<u8>, mut delta: u32) -> Option<()> {
+    if delta > 0x0fff_ffff {
+        return None;
+    }
+    let mut bytes = [0; 4];
+    let mut first = 3;
+    bytes[first] = (delta & 127) as u8;
+    delta >>= 7;
+    while delta != 0 {
+        first -= 1;
+        bytes[first] = ((delta & 127) | 128) as u8;
+        delta >>= 7;
+    }
+    out.extend(&bytes[first..]);
+    Some(())
 }
 
 fn midi_payload(bytes: &[u8]) -> Result<&[u8], String> {
@@ -373,5 +528,34 @@ mod tests {
         }
         let midi = parse(&midi, &AtomicBool::new(false)).unwrap();
         assert!((midi.get_length() - 0.75).abs() < 0.001);
+    }
+
+    #[test]
+    fn dmx_mus_uses_its_clock_and_maps_percussion_without_colliding() {
+        let score = [
+            0x40,
+            0,
+            8, // program change
+            0x1f,
+            0x80 | 36,
+            90, // percussion
+            0x90,
+            0x80 | 60,
+            87,
+            70, // note and half a second
+            0x00,
+            60,
+            0x60, // release and end
+        ];
+        let mut mus = b"MUS\x1a".to_vec();
+        mus.extend((score.len() as u16).to_le_bytes());
+        mus.extend([16, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+        mus.extend(score);
+        let cancel = AtomicBool::new(false);
+        let midi = mus_midi(&mus, &cancel).unwrap();
+        assert!(midi[22..].starts_with(&[0, 0xc0, 8, 0, 0x99, 36, 90]));
+        assert!((parse(&mus, &cancel).unwrap().get_length() - 0.5).abs() < 0.001);
+        assert!(parse(&mus[..mus.len() - 1], &cancel).is_err());
+        assert!(mus_midi(&mus, &AtomicBool::new(true)).is_none());
     }
 }

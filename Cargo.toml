@@ -1,6 +1,6 @@
 [package]
 name = "coffee"
-version = "1.23.0"
+version = "1.24.0"
 edition = "2024"
 description = "Coffee, a native libmpv media player"
 
@@ -34,6 +34,7 @@ zip = { version = "4.6", default-features = false, features = ["deflate-flate2"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
+percent-encoding = "2"
 pollster = "0.4"
 tar = "0.4"
 x11rb = "0.13"

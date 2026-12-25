@@ -5,7 +5,7 @@ use std::{
 };
 
 const VIDEO_EXTENSIONS: &str = "mp4 m4v mkv webm mov qt avi mpeg mpg m1v m2v m2t m2ts mts ts ogv wmv asf flv f4v vob evo 3gp 3g2 mxf dv rm rmvb rv nut sdp h264 264 h265 265 hevc h266 vvc obu ivf y4m apv mj2 mjp2 drc gxf lxf viv nsv fli flc amv mtv roq bik smk mve pss thp usm sfd film vqa r3d";
-const AUDIO_EXTENSIONS: &str = "mp3 mp2 mp1 flac wav wave bwf w64 m4a m4b opus aac ogg oga wma aiff aif aifc alac ac3 eac3 ec3 dts dtshd thd mlp ape mka weba adts latm wv tta caf au snd amr awb gsm ra oma aa3 at3 ircam sph voc shn cue mid midi rmi dsf dff spx mpc mpp mp+ tak mod xm s3m it mtm stm 669 far med mmd okt ult amf dsm dbm dmf gdm j2b psm pt36 ptm imf mo3 umx brstm bcstm bfstm vag fsb xma wem";
+const AUDIO_EXTENSIONS: &str = "mp3 mp2 mp1 flac wav wave bwf w64 m4a m4b opus aac ogg oga wma aiff aif aifc alac ac3 eac3 ec3 dts dtshd thd mlp ape mka weba adts latm wv tta caf au snd amr awb gsm ra oma aa3 at3 ircam sph voc shn cue mid midi rmi mus sid dsf dff spx mpc mpp mp+ tak mod xm s3m it mtm stm 669 far med mmd okt ult amf dsm dbm dmf gdm j2b psm pt36 ptm imf mo3 umx brstm bcstm bfstm vag fsb xma wem";
 
 fn media_extensions() -> impl Iterator<Item = &'static str> {
     [
@@ -55,7 +55,8 @@ fn picker_filter(picker: crate::Picker) -> (&'static str, Vec<&'static str>) {
         Subtitles => (
             "Subtitle files",
             vec![
-                "srt", "vtt", "ass", "ssa", "sub", "idx", "smi", "sami", "sup", "scc",
+                "srt", "vtt", "ass", "ssa", "sub", "idx", "smi", "sami", "sup", "scc", "ttml",
+                "dfxp", "stl", "usf", "kate", "ogg", "ogx", "ogv",
             ],
         ),
         Save => ("Coffee playlists", vec!["json"]),
@@ -63,7 +64,8 @@ fn picker_filter(picker: crate::Picker) -> (&'static str, Vec<&'static str>) {
         Load => (
             "Playlists",
             vec![
-                "json", "m3u", "m3u8", "xspf", "pls", "asx", "wpl", "smil", "ram",
+                "json", "m3u", "m3u8", "xspf", "pls", "asx", "wpl", "smil", "ram", "b4s", "qtl",
+                "xml",
             ],
         ),
     }

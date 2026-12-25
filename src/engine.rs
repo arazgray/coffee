@@ -595,6 +595,23 @@ impl Engine {
         if stream < 0 {
             return Err(mpv.api.error(stream));
         }
+        #[cfg(target_os = "linux")]
+        {
+            for (scheme, open) in [
+                (
+                    c"coffee-share",
+                    crate::remote_share::open as crate::preload::OpenFn,
+                ),
+                (c"coffee-sftp", crate::sftp::open as crate::preload::OpenFn),
+            ] {
+                let stream = unsafe {
+                    (mpv.api.stream_add)(mpv.handle, scheme.as_ptr(), ptr::null_mut(), open)
+                };
+                if stream < 0 {
+                    return Err(mpv.api.error(stream));
+                }
+            }
+        }
         mpv.add_hook(0, c"on_load")?;
         Ok(mpv)
     }
@@ -958,15 +975,86 @@ impl Engine {
                 Ok(())
             });
             if let Err(error) = result {
-                self.fail_midi(error);
+                self.fail_source(error);
             }
             self.continue_hook(pending.hook);
         }
     }
 
-    fn fail_midi(&self, error: String) {
-        let _ = self.set("stream-open-filename", "coffee-ram://unreadable-midi");
+    fn fail_source(&self, error: String) {
+        let _ = self.set("stream-open-filename", "coffee-ram://unreadable-source");
         self.source_error.replace(Some(error));
+    }
+
+    fn protocol_available(&self, protocol: &str) -> bool {
+        self.get("protocol-list")
+            .as_array()
+            .is_some_and(|list| list.iter().any(|value| value.as_str() == Some(protocol)))
+    }
+
+    fn share_source(&self, scheme: &str, url: &str) -> Result<String, String> {
+        if scheme == "sftp" {
+            #[cfg(target_os = "linux")]
+            if crate::sftp::available() {
+                return Ok(format!("coffee-sftp://{url}"));
+            }
+            return Err(
+                "Verified SFTP requires the system libssh backend (currently Linux).".into(),
+            );
+        }
+        if self.protocol_available(scheme) {
+            return Ok(url.to_owned());
+        }
+        #[cfg(target_os = "linux")]
+        if crate::remote_share::available(scheme) {
+            return Ok(format!("coffee-share://{url}"));
+        }
+        #[cfg(windows)]
+        if scheme == "smb" {
+            let path = url::Url::parse(&format!("file://{}", &url[6..]))
+                .ok()
+                .and_then(|url| url.to_file_path().ok())
+                .ok_or("Couldn’t convert the SMB URL to a Windows share path.")?;
+            return Ok(path.to_string_lossy().into_owned());
+        }
+        Err(format!(
+            "This libmpv build does not support {scheme} URLs and no compatible system share library was found."
+        ))
+    }
+
+    pub fn disc_menu_available(&self) -> bool {
+        self.get("options/disc-menu").as_bool().is_some()
+    }
+
+    fn prepare_device(&self, source: crate::device_source::Source<'_>) -> Result<(), String> {
+        let (protocol, option) = source.runtime();
+        if !self.protocol_available(protocol) {
+            return Err(format!(
+                "This libmpv build does not support {protocol} inputs."
+            ));
+        }
+        if source.optical_menu() && source.target == "menu" && !self.disc_menu_available() {
+            return Err("Disc menus require libmpv 0.42 or newer with disc navigation.".into());
+        }
+        if let Some((option, path)) = option.zip(source.device) {
+            self.set(&format!("file-local-options/{option}"), path)?;
+        }
+        if source.kind == "dvb"
+            && let Some(channels) = std::env::var_os("COFFEE_DVB_CHANNELS").map(PathBuf::from)
+        {
+            if !channels.is_file() {
+                return Err("COFFEE_DVB_CHANNELS must point to an existing channel list.".into());
+            }
+            self.set("file-local-options/dvbin-file", &channels.to_string_lossy())?;
+        }
+        if matches!(source.kind, "av" | "dvb") {
+            // Live devices shouldn't queue seconds of content or wait for a cache fill.
+            let _ = self.set("file-local-options/cache", "no");
+        }
+        self.set(
+            "stream-open-filename",
+            &format!("{protocol}://{}", source.target),
+        )
     }
 
     fn prepare_source(&self, hook: u64) {
@@ -979,15 +1067,62 @@ impl Engine {
             self.continue_hook(hook);
             return;
         };
-        if let Some(audio) =
-            crate::midi::local_path(path).or_else(|| crate::tracker::local_path(path))
+        if let Some(device) = crate::device_source::Source::parse(path) {
+            if device.kind == "vcd" {
+                let track = device.target.parse().unwrap_or(1);
+                let source = device.device.map(PathBuf::from);
+                match crate::midi::Job::spawn("Video CD", move |cancel| {
+                    crate::video_cd::extract(track, source.as_deref(), cancel)
+                }) {
+                    Ok(job) => {
+                        self.midi.replace(Some(PendingMidi { hook, job }));
+                    }
+                    Err(error) => {
+                        self.fail_source(error);
+                        self.continue_hook(hook);
+                    }
+                }
+                return;
+            }
+            if let Err(error) = self.prepare_device(device) {
+                self.fail_source(error);
+            }
+            self.continue_hook(hook);
+            return;
+        }
+        if let Some(address) = path.strip_prefix("mms://")
+            && !self.protocol_available("mms")
+        {
+            let _ = self.set("stream-open-filename", &format!("mmsh://{address}"));
+        }
+        if let Some(scheme @ ("smb" | "nfs" | "sftp")) = crate::library::stream_scheme(path) {
+            let result = crate::library::normalize_stream(path)
+                .ok_or_else(|| "Invalid network share URL.".to_owned())
+                .and_then(|url| self.share_source(scheme, &url))
+                .and_then(|source| self.set("stream-open-filename", &source));
+            match result {
+                Ok(()) if scheme == "sftp" => {
+                    self.source_error.replace(Some(
+                        "Couldn’t open SFTP. Check the file path, SSH keys and known_hosts entry."
+                            .to_owned(),
+                    ));
+                }
+                Err(error) => self.fail_source(error),
+                _ => {}
+            }
+            self.continue_hook(hook);
+            return;
+        }
+        if let Some(audio) = crate::midi::local_path(path)
+            .or_else(|| crate::tracker::local_path(path))
+            .or_else(|| crate::sid::local_path(path))
         {
             match crate::midi::Job::start(audio.to_owned()) {
                 Ok(job) => {
                     self.midi.replace(Some(PendingMidi { hook, job }));
                 }
                 Err(error) => {
-                    self.fail_midi(error);
+                    self.fail_source(error);
                     self.continue_hook(hook);
                 }
             }

@@ -289,12 +289,12 @@ pub type OpenFn = unsafe extern "C" fn(Cookie, *mut c_char, *mut StreamInfo) -> 
 
 #[repr(C)]
 pub struct StreamInfo {
-    cookie: Cookie,
-    read: ReadFn,
-    seek: SeekFn,
-    size: SizeFn,
-    close: CloseFn,
-    cancel: Option<CloseFn>,
+    pub(crate) cookie: Cookie,
+    pub(crate) read: ReadFn,
+    pub(crate) seek: SeekFn,
+    pub(crate) size: SizeFn,
+    pub(crate) close: CloseFn,
+    pub(crate) cancel: Option<CloseFn>,
 }
 
 #[derive(Default)]

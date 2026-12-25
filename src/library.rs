@@ -10,6 +10,10 @@ use url::Url;
 const MAX_PLAYLIST_BYTES: u64 = 2 * 1024 * 1024;
 const XSPF: &str = "http://xspf.org/ns/0/";
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
+const PLIST_DTD: [&str; 2] = [
+    r#"<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">"#,
+    r#"<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">"#,
+];
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Playlist {
@@ -20,7 +24,8 @@ pub struct Playlist {
 pub fn stream_scheme(input: &str) -> Option<&str> {
     let (scheme, _) = input.split_once("://")?;
     [
-        "http", "https", "rtsp", "rtsps", "rtp", "udp", "rtmp", "rtmps", "srt", "rist",
+        "http", "https", "rtsp", "rtsps", "rtp", "udp", "rtmp", "rtmps", "srt", "rist", "ftp",
+        "sftp", "mms", "mmsh", "mmst", "smb", "nfs",
     ]
     .into_iter()
     .find(|candidate| scheme.eq_ignore_ascii_case(candidate))
@@ -35,13 +40,17 @@ pub fn normalize_stream(input: &str) -> Option<String> {
     // `udp://@group:port` is VLC's listen syntax. FFmpeg expects the group
     // itself in the host; an empty `@` does not represent credentials.
     let (_, address) = input.split_once("://")?;
-    let input = if matches!(scheme, "udp" | "rtp") {
-        format!(
+    let input = match scheme {
+        "udp" | "rtp" => format!(
             "{scheme}://{}",
-            address.strip_prefix('@').unwrap_or(address)
-        )
-    } else {
-        input.to_owned()
+            address.strip_prefix('@').unwrap_or(address),
+        ),
+        // url treats these as non-special schemes: normalize mixed case
+        // before handing them to libmpv's protocol dispatch.
+        "ftp" | "sftp" | "mms" | "mmsh" | "mmst" | "smb" | "nfs" => {
+            format!("{scheme}://{address}")
+        }
+        _ => input.to_owned(),
     };
     let url = Url::parse(&input).ok()?;
     if url.host_str().is_none_or(str::is_empty) || url.port() == Some(0) {
@@ -52,6 +61,32 @@ pub fn normalize_stream(input: &str) -> Option<String> {
             || !url.username().is_empty()
             || url.password().is_some()
             || !matches!(url.path(), "" | "/"))
+    {
+        return None;
+    }
+    if matches!(scheme, "ftp" | "sftp" | "mms" | "mmsh" | "mmst")
+        && (matches!(url.path(), "" | "/") || url.password().is_some())
+    {
+        // Direct media URLs, not directory browsers. Don't put passwords in
+        // new URL types that can appear in stream history or a playlist.
+        return None;
+    }
+    if scheme == "sftp" && (url.query().is_some() || url.fragment().is_some()) {
+        return None;
+    }
+    if matches!(scheme, "smb" | "nfs")
+        && (url.path_segments()?.filter(|part| !part.is_empty()).count() < 2
+            || url.path().ends_with('/')
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || (scheme == "nfs" && url.port().is_some())
+            || url.fragment().is_some()
+            || (scheme == "smb" && url.query().is_some())
+            || url.query_pairs().any(|(key, value)| match key.as_ref() {
+                "version" => !matches!(value.as_ref(), "3" | "4"),
+                "nfsport" | "mountport" => !matches!(value.parse::<u16>(), Ok(1..=65535)),
+                _ => true,
+            }))
     {
         return None;
     }
@@ -68,6 +103,9 @@ pub fn normalize(input: &str) -> Option<String> {
     }
     if stream_scheme(input).is_some() {
         return normalize_stream(input);
+    }
+    if let Some(source) = crate::device_source::Source::parse(input) {
+        return Some(source.url());
     }
     if let Ok(url) = Url::parse(input) {
         match url.scheme() {
@@ -147,7 +185,7 @@ pub fn load(path: &Path) -> Result<Playlist, String> {
             files: load_pls(text)?,
             current: 0,
         }
-    } else if ["asx", "wpl", "smil"]
+    } else if ["asx", "wpl", "smil", "b4s", "qtl", "xml"]
         .iter()
         .any(|suffix| extension.eq_ignore_ascii_case(suffix))
     {
@@ -176,6 +214,9 @@ pub fn load(path: &Path) -> Result<Playlist, String> {
             .iter()
             .enumerate()
             .filter_map(|(index, entry)| {
+                if crate::device_source::Source::parse(entry).is_some() {
+                    return None;
+                }
                 let normalized = if Url::parse(entry).is_ok() || Path::new(entry).is_absolute() {
                     normalize(entry)
                 } else {
@@ -202,13 +243,34 @@ fn load_xml_references(text: &str, extension: &str) -> Result<Vec<String>, Strin
         nodes_limit: 100_000,
         ..Default::default()
     };
+    let plist;
+    let text = if name == "xml"
+        && let Some(index) = text.find("<!DOCTYPE")
+        && let Some(dtd) = PLIST_DTD
+            .iter()
+            .find(|&&dtd| text[index..].starts_with(dtd))
+    {
+        // The two stock iTunes prologs are inert. Keep DTD and entity
+        // processing disabled for the XML parser, including other plists.
+        plist = [&text[..index], &text[index + dtd.len()..]].concat();
+        &plist
+    } else {
+        text
+    };
     let document = roxmltree::Document::parse_with_options(text, options)
         .map_err(|error| format!("Invalid {name} playlist: {error}"))?;
     let root = document.root_element();
     let is = |node: roxmltree::Node<'_, '_>, tag| {
         node.is_element() && node.tag_name().name().eq_ignore_ascii_case(tag)
     };
-    if !is(root, if name == "asx" { "asx" } else { "smil" }) {
+    let kind = match name.as_str() {
+        "asx" => "asx",
+        "b4s" => "WinampXML",
+        "qtl" => "embed",
+        "xml" => "plist",
+        _ => "smil",
+    };
+    if !is(root, kind) {
         return Err(format!("Invalid {name} playlist: unexpected root element."));
     }
     let attribute = |node: roxmltree::Node<'_, '_>, attr| {
@@ -230,6 +292,35 @@ fn load_xml_references(text: &str, extension: &str) -> Result<Vec<String>, Strin
             })
             .collect());
     }
+    if name == "b4s" {
+        return Ok(root
+            .children()
+            .filter(|&node| is(node, "playlist"))
+            .flat_map(|node| node.children())
+            .filter(|&node| is(node, "entry"))
+            .filter_map(|node| attribute(node, "playstring"))
+            .collect());
+    }
+    if name == "qtl" {
+        return Ok(attribute(root, "src").into_iter().collect());
+    }
+    if name == "xml" {
+        let tracks = root
+            .children()
+            .find(|&node| is(node, "dict"))
+            .and_then(|dict| plist_value(dict, "Tracks"))
+            .filter(|&node| is(node, "dict"))
+            .ok_or("Expected the Tracks dictionary in an iTunes library export.")?;
+        return Ok(tracks
+            .children()
+            .filter(|&node| is(node, "dict"))
+            .filter_map(|node| plist_value(node, "Location"))
+            .filter(|&node| is(node, "string"))
+            .filter_map(|node| node.text().map(str::trim))
+            .filter(|location| !location.is_empty())
+            .map(str::to_owned)
+            .collect());
+    }
     Ok(root
         .children()
         .filter(|&n| is(n, "body"))
@@ -237,6 +328,19 @@ fn load_xml_references(text: &str, extension: &str) -> Result<Vec<String>, Strin
         .filter(|&n| is(n, "media") || is(n, "audio") || is(n, "video"))
         .filter_map(|n| attribute(n, "src"))
         .collect())
+}
+
+fn plist_value<'a, 'input>(
+    dict: roxmltree::Node<'a, 'input>,
+    key: &str,
+) -> Option<roxmltree::Node<'a, 'input>> {
+    let mut values = dict.children().filter(roxmltree::Node::is_element);
+    while let (Some(name), Some(value)) = (values.next(), values.next()) {
+        if name.has_tag_name("key") && name.text() == Some(key) {
+            return Some(value);
+        }
+    }
+    None
 }
 
 fn load_pls(text: &str) -> Result<Vec<String>, String> {
@@ -318,7 +422,8 @@ fn load_xspf(text: &str, path: &Path) -> Result<Vec<String>, String> {
                         return normalize(text);
                     }
                     let url = rebase(&base, node)?.join(text).ok()?;
-                    normalize(url.as_str())
+                    (crate::device_source::Source::parse(url.as_str()).is_none())
+                        .then(|| normalize(url.as_str()))?
                 });
             if let Some(location) = location {
                 files.push(location);
@@ -342,6 +447,19 @@ pub fn save(path: &Path, playlist: &Playlist) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_devices_are_not_imported_from_playlists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local.m3u");
+        fs::write(
+            &path,
+            "#EXTM3U\ncdda://\ndvd://menu\nhttps://example.org/clip.mp4\n",
+        )
+        .unwrap();
+        assert_eq!(load(&path).unwrap().files, ["https://example.org/clip.mp4"]);
+        assert_eq!(normalize("cdda://").as_deref(), Some("cdda://"));
+    }
 
     #[test]
     fn normalizes_file_uris_and_rejects_non_media_protocols() {
@@ -385,6 +503,13 @@ mod tests {
             "rtmps://camera.local/live/stream",
             "srt://127.0.0.1:9000?mode=caller",
             "rist://127.0.0.1:9001",
+            "ftp://media.local/videos/clip.mp4",
+            "sftp://viewer@media.local/videos/clip.mp4",
+            "mms://media.local/live",
+            "mmsh://media.local/live",
+            "mmst://media.local/live",
+            "smb://media.local/shared/clip.mp4",
+            "nfs://media.local/export/clip.mp4?version=4",
         ] {
             assert_eq!(normalize_stream(url).as_deref(), Some(url));
         }
@@ -398,7 +523,13 @@ mod tests {
             "srt://127.0.0.1",
             "rist://127.0.0.1:0",
             "https://host.invalid/\nrest",
-            "ftp://host.invalid/media",
+            "ftp://host.invalid/",
+            "ftp://user:password@host.invalid/media",
+            "sftp:///media",
+            "mms://",
+            "smb://viewer:secret@media.local/shared/clip.mp4",
+            "nfs://media.local/export/clip.mp4?uid=0",
+            "smb://media.local/shared/",
             "dvd://1",
         ] {
             assert!(normalize_stream(invalid).is_none(), "accepted {invalid}");
@@ -464,7 +595,7 @@ mod tests {
 <playlist xmlns="http://xspf.org/ns/0/" version="1">
   <trackList xml:base="Music/">
     <track><location>Play%20me.mid</location></track>
-    <track><location>ftp://blocked.local/file.mp3</location><location xml:base="https://sound.local/">mix.mp3?track=1&amp;other=2</location></track>
+    <track><location>gopher://blocked.local/file.mp3</location><location xml:base="https://sound.local/">mix.mp3?track=1&amp;other=2</location></track>
     <track><location>rtsp://camera.local/live</location></track>
     <track><title>No location</title></track>
   </trackList>
@@ -490,6 +621,52 @@ mod tests {
         let path = temp.path().join("invalid.xspf");
         fs::write(&path, r#"<!DOCTYPE playlist [<!ENTITY x SYSTEM "file:///etc/hosts">]>
 <playlist xmlns="http://xspf.org/ns/0/"><trackList><track><location>&x;</location></track></trackList></playlist>"#).unwrap();
+        assert!(load(&path).is_err());
+    }
+
+    #[test]
+    fn imports_winamp_quicktime_and_itunes_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("Clip A.mp4");
+        let uri = Url::from_file_path(&local).unwrap();
+        let apple = format!(
+            r#"<?xml version="1.0"?>{}
+<plist version="1.0"><dict>
+  <key>Tracks</key><dict>
+    <key>42</key><dict><key>Name</key><string>One</string><key>Location</key><string>{uri}</string></dict>
+    <key>71</key><dict><key>Location</key><string>https://example.org/two.mp4</string></dict>
+    <key>99</key><dict><key>Name</key><string>Missing location</string></dict>
+  </dict>
+</dict></plist>"#,
+            PLIST_DTD[0]
+        );
+        for (name, source, count) in [
+            (
+                "old.b4s",
+                format!(
+                    r#"<WinampXML><playlist><entry Playstring="{uri}" />
+               <entry Playstring="https://example.org/two.mp4" /></playlist></WinampXML>"#
+                ),
+                2,
+            ),
+            (
+                "link.qtl",
+                format!(r#"<embed src="{uri}" autoplay="true"/>"#),
+                1,
+            ),
+            ("Library.xml", apple, 2),
+        ] {
+            let path = dir.path().join(name);
+            fs::write(&path, source).unwrap();
+            let list = load(&path).unwrap();
+            assert_eq!(list.files.len(), count);
+            assert_eq!(Path::new(&list.files[0]), local);
+            if count == 2 {
+                assert_eq!(list.files[1], "https://example.org/two.mp4");
+            }
+        }
+        let path = dir.path().join("Invalid.xml");
+        fs::write(&path, r#"<!DOCTYPE plist [<!ENTITY blocked "file.mp4">]><plist><dict><key>Tracks</key><dict><key>1</key><dict><key>Location</key><string>&blocked;</string></dict></dict></dict></plist>"#).unwrap();
         assert!(load(&path).is_err());
     }
 }

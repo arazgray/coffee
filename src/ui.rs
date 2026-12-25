@@ -36,6 +36,8 @@ const SEEK_PREVIEW_WIDTH: i32 = 400;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Menu {
     Open,
+    Devices,
+    Network,
     More,
     Continue,
     HistoryItem,
@@ -82,6 +84,10 @@ pub enum Action {
     GalleryResize,
     AddFiles,
     OpenStream,
+    OpenDevice(&'static str),
+    ScanNetwork,
+    BrowseNetwork(usize),
+    BackNetwork,
     SubmitStream,
     CancelStream,
     CancelOpen,
@@ -765,6 +771,7 @@ pub struct View<'a> {
     pub slideshow_music: Option<&'a str>,
     pub picking_file: bool,
     pub stream: Option<StreamView<'a>>,
+    pub network_browser: Option<&'a crate::upnp::Browser>,
     pub resume: Option<f64>,
     pub paused: bool,
     pub muted: bool,
@@ -1973,7 +1980,7 @@ fn stream_panel(f: &mut Frame, v: View<'_>, stream: StreamView<'_>) {
                 if stream.invalid {
                     "Enter a supported stream URL."
                 } else {
-                    "HTTP(S), RTSP, RTMP, RTP, UDP, SRT, or RIST."
+                    "Enter a media URL or device address."
                 },
                 ((width - 28) / 7).max(1) as usize,
             ),
@@ -2935,11 +2942,52 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu, bar: &TopBar) {
                 row("Open Folder as Gallery", Action::OpenGallery),
                 row("Add files to queue", Action::AddFiles),
                 row("Open a Stream", Action::OpenStream),
+                row("Open a Disc", Action::Menu(Menu::Devices)),
+                row("Browse Network Media", Action::ScanNetwork),
             ]);
             if !v.bookmarks.is_empty() {
                 rows.push(row("Continue Watching", Action::Menu(Menu::Continue)));
             }
             "OPEN"
+        }
+        Menu::Devices => {
+            rows.extend([
+                row("DVD Menu", Action::OpenDevice("dvd://menu")),
+                row("DVD Movie", Action::OpenDevice("dvd://")),
+                row("Blu-ray Menu", Action::OpenDevice("bd://menu")),
+                row("Blu-ray Movie", Action::OpenDevice("bd://")),
+                row("Audio CD", Action::OpenDevice("cdda://")),
+                row("Video CD or Super Video CD", Action::OpenDevice("vcd://")),
+                row("Back", Action::Menu(Menu::Open)),
+            ]);
+            "OPEN A DISC"
+        }
+        Menu::Network => {
+            rows.push(row("Back", Action::BackNetwork));
+            if let Some(browser) = v.network_browser {
+                if browser.busy {
+                    rows.push(note(if browser.parents.is_empty() {
+                        "Looking for UPnP media servers"
+                    } else {
+                        "Opening network folder"
+                    }));
+                } else {
+                    if browser.parents.is_empty() {
+                        rows.push(row("Scan again", Action::ScanNetwork));
+                    }
+                    if !browser.status.is_empty() {
+                        rows.push(note(&browser.status));
+                    }
+                    for (index, item) in browser.items.iter().enumerate() {
+                        let label = match item.target {
+                            crate::upnp::Target::Media(_) => item.title.clone(),
+                            _ => format!("{} ›", item.title),
+                        };
+                        rows.push(row(&label, Action::BrowseNetwork(index)));
+                    }
+                }
+            }
+            "NETWORK MEDIA"
         }
         Menu::More => {
             let index = v.media.index.unwrap_or_default();
@@ -3442,6 +3490,8 @@ fn menu_panel(f: &mut Frame, v: View<'_>, menu: Menu, bar: &TopBar) {
                 "L  —  Playlist",
                 "I  —  Media details",
                 "J  —  Chapters",
+                "Shift+D  —  Disc menu",
+                "Shift+B  —  Blu-ray popup",
                 "P  —  Playback settings",
                 "Tab / Shift+Tab  —  Focus controls",
                 "↑ / ↓ / Enter  —  Choose a menu item",
@@ -4179,6 +4229,7 @@ mod tests {
             slideshow_music: None,
             picking_file: false,
             stream: None,
+            network_browser: None,
             resume: None,
             paused: false,
             muted: false,

@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "coffee"
-version = "1.23.0"
+version = "1.24.0"
 dependencies = [
  "arboard",
  "ash",
@@ -444,6 +444,7 @@ dependencies = [
  "objc2-app-kit",
  "objc2-foundation",
  "openreadout-jpegxr",
+ "percent-encoding",
  "png",
  "pollster",
  "resvg",

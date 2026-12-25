@@ -1,7 +1,9 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod branding;
+mod caption_source;
 mod crop;
+mod device_source;
 mod engine;
 mod extended_photo;
 mod fonts;
@@ -11,8 +13,10 @@ mod hdr_photo;
 mod heif_source;
 mod history;
 mod image_source;
+mod kate;
 mod launch;
 mod library;
+mod media_helper;
 mod midi;
 mod motion_photo;
 mod photo_edit;
@@ -23,8 +27,13 @@ mod platform;
 mod preload;
 mod prepare;
 mod raw_source;
+#[cfg(target_os = "linux")]
+mod remote_share;
 mod scale;
 mod seek_preview;
+#[cfg(target_os = "linux")]
+mod sftp;
+mod sid;
 mod slideshow;
 mod state;
 mod subtitles;
@@ -32,6 +41,8 @@ mod tone_mapping;
 mod tracker;
 mod ui;
 mod updates;
+mod upnp;
+mod video_cd;
 mod video_crop;
 
 use engine::{Engine, Event, PlaybackPosition, PointerEvent};
@@ -52,6 +63,10 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -78,6 +93,8 @@ enum Input {
     #[cfg(target_os = "macos")]
     Quit,
     Picked(Picker, Result<Vec<String>, String>),
+    KateReady(u64, bool, Result<tempfile::NamedTempFile, String>),
+    NetworkReady(u64, Result<Vec<upnp::Item>, String>),
     PhotoAppOpened(Result<(), String>),
     PhotoSaved(Option<i64>, Result<photo_edit::SavedCopy, String>),
     PhotoCopied(Option<arboard::Clipboard>, Result<(), String>),
@@ -87,6 +104,21 @@ enum Input {
     UpdateChecked(Result<Option<updates::Update>, String>),
     UpdateProgress(u8),
     UpdatePrepared(Result<updates::Prepared, String>),
+}
+
+struct KateJob {
+    id: u64,
+    cancelled: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for KateJob {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -470,6 +502,10 @@ struct App {
     history: History,
     watch: Option<Watch>,
     subtitles: subtitles::Subtitles,
+    caption_files: Vec<tempfile::NamedTempFile>,
+    kate_job: Option<KateJob>,
+    kate_serial: u64,
+    network_browser: upnp::Browser,
     fonts: fonts::Catalog,
     font_query: String,
     font_input: bool,
@@ -557,7 +593,10 @@ impl App {
         let Some(stream) = &mut self.stream else {
             return Ok(());
         };
-        let Some(url) = library::normalize_stream(stream.text.trim()) else {
+        let input = stream.text.trim();
+        let Some(url) = library::normalize_stream(input)
+            .or_else(|| device_source::Source::parse(input).map(|source| source.url()))
+        else {
             stream.invalid = true;
             return Ok(());
         };
@@ -720,7 +759,10 @@ impl App {
         interrupted: bool,
         position: Option<f64>,
     ) {
-        let missing = !source.is_empty() && !is_stream(&source) && !Path::new(&source).exists();
+        let missing = !source.is_empty()
+            && !is_stream(&source)
+            && device_source::Source::parse(&source).is_none()
+            && !Path::new(&source).exists();
         let message = if missing {
             "The file may have moved or the drive is disconnected.".into()
         } else if is_stream(&source) && !interrupted {
@@ -825,7 +867,9 @@ impl App {
                 let paste = self.mpv.get("clipboard/text");
                 if let Some(text) = paste.as_str() {
                     let text = text.trim();
-                    if stream.text == "https://" && is_stream(text) {
+                    if stream.text == "https://"
+                        && (is_stream(text) || device_source::Source::parse(text).is_some())
+                    {
                         stream.all = true;
                     }
                     stream.insert(text);
@@ -2088,6 +2132,36 @@ impl App {
                     self.note(error);
                 }
             }
+            Input::KateReady(id, explicit, result) => {
+                if self.kate_job.as_ref().is_some_and(|job| job.id == id) {
+                    self.kate_job = None;
+                    if let Err(error) = result
+                        .and_then(|file| self.attach_subtitle("Ogg Kate", Some(file), explicit))
+                    {
+                        self.note(format!("Couldn’t add Kate captions: {error}"));
+                    }
+                }
+            }
+            Input::NetworkReady(id, result) => {
+                let browser = &mut self.network_browser;
+                if browser.request == id {
+                    browser.busy = false;
+                    match result {
+                        Ok(items) => {
+                            browser.items = items;
+                            if browser.items.is_empty() {
+                                browser.status = if browser.parents.is_empty() {
+                                    "No UPnP media servers found."
+                                } else {
+                                    "No playable items in this folder."
+                                }
+                                .to_owned();
+                            }
+                        }
+                        Err(error) => browser.status = error,
+                    }
+                }
+            }
             Input::VideoCropReady(id, result) => {
                 if self.video_inspection != Some(id) {
                     return;
@@ -2237,11 +2311,7 @@ impl App {
                         }
                     }
                     Picker::Subtitles => {
-                        if let Err(e) = self.mpv.command(&["sub-add", value, "select"]) {
-                            self.note(e);
-                        } else if let Some(id) = self.mpv.get("current-tracks/sub/id").as_i64()
-                            && let Err(error) = self.subtitles.select(&self.mpv, id)
-                        {
+                        if let Err(error) = self.add_subtitle(value) {
                             self.note(error);
                         }
                     }
@@ -2289,6 +2359,125 @@ impl App {
         }
     }
 
+    fn add_subtitle(&mut self, path: &str) -> Result<(), String> {
+        let absolute = std::path::absolute(path).map_err(|error| error.to_string())?;
+        if kate::has_captions(&absolute) {
+            return self.start_kate(absolute, true);
+        }
+        let prepared = caption_source::prepare(Path::new(path))?;
+        self.attach_subtitle(path, prepared, true)
+    }
+
+    fn attach_subtitle(
+        &mut self,
+        path: &str,
+        prepared: Option<tempfile::NamedTempFile>,
+        explicit: bool,
+    ) -> Result<(), String> {
+        if prepared.is_some() && self.caption_files.len() >= 32 {
+            return Err("Reopen the media before adding more converted subtitle tracks.".into());
+        }
+        let source = prepared.as_ref().map_or_else(
+            || std::borrow::Cow::Borrowed(path),
+            |file| file.path().to_string_lossy(),
+        );
+        let select = explicit
+            || self.mpv.get("track-list").as_array().is_some_and(|tracks| {
+                !tracks
+                    .iter()
+                    .any(|track| track["type"].as_str() == Some("sub"))
+            });
+        let flag = if select { "select" } else { "auto" };
+        if prepared.is_some() {
+            let title = Path::new(path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(path);
+            self.mpv.command(&["sub-add", &source, flag, title])?;
+        } else {
+            self.mpv.command(&["sub-add", &source, flag])?;
+        }
+        if let Some(file) = prepared {
+            // libmpv may seek or reopen an external track after loading it.
+            self.caption_files.push(file);
+        }
+        if explicit && let Some(id) = self.mpv.get("current-tracks/sub/id").as_i64() {
+            self.subtitles.select(&self.mpv, id)?;
+        }
+        Ok(())
+    }
+
+    fn start_kate(&mut self, path: PathBuf, explicit: bool) -> Result<(), String> {
+        self.kate_job = None;
+        self.kate_serial = self.kate_serial.wrapping_add(1);
+        let id = self.kate_serial;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancelled);
+        let tx = self.tx.clone();
+        let worker = thread::Builder::new()
+            .name("coffee-kate-captions".into())
+            .spawn(move || {
+                let result = kate::prepare(&path, &stop);
+                let _ = tx.send(Input::KateReady(id, explicit, result));
+            })
+            .map_err(|error| error.to_string())?;
+        self.kate_job = Some(KateJob {
+            id,
+            cancelled,
+            worker: Some(worker),
+        });
+        Ok(())
+    }
+
+    fn browse_network(&mut self, target: Option<upnp::Target>) -> Result<(), String> {
+        if let Some(upnp::Target::Media(url)) = target {
+            self.menu = None;
+            self.open_files([url.to_string()], OpenMode::Play);
+            return Ok(());
+        }
+        self.menu = Some(Menu::Network);
+        self.focus = None;
+        self.focus_after_scroll = None;
+        let browser = &mut self.network_browser;
+        browser.request = browser.request.wrapping_add(1);
+        let id = browser.request;
+        let tx = self.tx.clone();
+        thread::Builder::new()
+            .name("coffee-upnp".into())
+            .spawn({
+                let target = target.clone();
+                move || {
+                    let result = target.map_or_else(upnp::discover, upnp::open);
+                    let _ = tx.send(Input::NetworkReady(id, result));
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        if target.is_none() {
+            browser.parents.clear();
+            browser.items.clear();
+        } else {
+            browser.parents.push(std::mem::take(&mut browser.items));
+        }
+        browser.status.clear();
+        browser.busy = true;
+        self.scroll = 0;
+        Ok(())
+    }
+
+    fn network_back(&mut self) {
+        let browser = &mut self.network_browser;
+        browser.request = browser.request.wrapping_add(1);
+        browser.busy = false;
+        browser.status.clear();
+        if let Some(parent) = browser.parents.pop() {
+            browser.items = parent;
+            self.scroll = 0;
+            self.focus = None;
+        } else {
+            self.panel(Menu::Open);
+        }
+    }
+
     fn action(&mut self, action: Action) {
         self.hovered = Instant::now();
         if self.editor.is_some()
@@ -2309,9 +2498,30 @@ impl App {
                 self.panel(menu);
                 return;
             }
+            Action::OpenDevice(url) => {
+                self.menu = None;
+                self.open_files([url.to_owned()], OpenMode::Play);
+                return;
+            }
+            Action::ScanNetwork => self.browse_network(None),
+            Action::BrowseNetwork(index) => {
+                if let Some(item) = self.network_browser.items.get(index) {
+                    self.browse_network(Some(item.target.clone()))
+                } else {
+                    Ok(())
+                }
+            }
+            Action::BackNetwork => {
+                self.network_back();
+                return;
+            }
             Action::Escape => {
                 self.focus = None;
                 self.keyboard_mode = false;
+                if self.menu == Some(Menu::Network) {
+                    self.network_back();
+                    return;
+                }
                 if let Some(editor) = &mut self.editor {
                     if !self.picker && !editor.saving {
                         if editor.confirm_close {
@@ -2854,6 +3064,11 @@ impl App {
         self.keyboard_mode = false;
         self.focus = None;
         self.focus_after_scroll = None;
+        if action == Action::ClickStage && self.disc_navigation_active() {
+            self.pending_click = None;
+            let _ = self.mpv.command(&["discnav", "mouse-click"]);
+            return;
+        }
         let area = match action {
             Action::ClickStage if matches!(self.media.kind, Kind::Video | Kind::Image) => {
                 Some(ClickArea::Video)
@@ -2887,6 +3102,13 @@ impl App {
             self.pending_click = None;
             self.action(action);
         }
+    }
+
+    fn disc_navigation_active(&self) -> bool {
+        self.menu.is_none()
+            && self.stream.is_none()
+            && !self.picker
+            && self.mpv.get("disc-menu-active").as_bool() == Some(true)
     }
 
     fn maybe_drag_window(&mut self, mouse: Option<(i32, i32)>) {
@@ -3181,6 +3403,8 @@ impl App {
         match event {
             Event::Shutdown => return false,
             Event::Start(id) => {
+                self.kate_job = None;
+                self.caption_files.clear();
                 if self.live.as_ref().is_some_and(|live| live.clip_id == id) {
                     self.active_file = Some(id);
                     self.photo_drag = None;
@@ -3282,6 +3506,13 @@ impl App {
                     || matches!(self.media.kind, Kind::Video | Kind::Music)
                 {
                     self.chapters = Chapter::read(&self.mpv);
+                }
+                let source = Path::new(&self.media.path);
+                if self.media.kind == Kind::Video
+                    && kate::has_captions(source)
+                    && let Err(error) = self.start_kate(source.to_path_buf(), false)
+                {
+                    self.note(format!("Couldn’t add Kate captions: {error}"));
                 }
                 if self
                     .failure
@@ -3497,6 +3728,27 @@ impl App {
                 }
                 if name.starts_with("font-") {
                     self.font_key(&name);
+                    return true;
+                }
+                let disc_action = match name.as_str() {
+                    "disc-menu" => Some("menu"),
+                    "disc-popup" => Some("popup"),
+                    "disc-back" | "escape" if self.disc_navigation_active() => Some("prev"),
+                    "volume-up" if self.disc_navigation_active() => Some("up"),
+                    "volume-down" if self.disc_navigation_active() => Some("down"),
+                    "left" if self.disc_navigation_active() => Some("left"),
+                    "right" if self.disc_navigation_active() => Some("right"),
+                    "enter" | "space" if self.disc_navigation_active() => Some("select"),
+                    _ => None,
+                };
+                if let Some(action) = disc_action {
+                    if self.mpv.disc_menu_available() {
+                        if let Err(error) = self.mpv.command(&["discnav", action]) {
+                            self.note(error);
+                        }
+                    } else {
+                        self.note("Disc menus require libmpv 0.42 or newer.".to_owned());
+                    }
                     return true;
                 }
                 match name.as_str() {
@@ -3920,6 +4172,7 @@ impl App {
                     recent: &input.recent,
                     history_offset: input.history_offset,
                 }),
+                network_browser: Some(&self.network_browser),
                 resume: self.resume_offer(),
                 paused: self.timing.paused,
                 muted: self.timing.muted,
@@ -4282,6 +4535,10 @@ fn entry(
         history,
         watch: None,
         subtitles,
+        caption_files: Vec::new(),
+        kate_job: None,
+        kate_serial: 0,
+        network_browser: upnp::Browser::default(),
         fonts: fonts::Catalog::default(),
         font_query: String::new(),
         font_input: false,
